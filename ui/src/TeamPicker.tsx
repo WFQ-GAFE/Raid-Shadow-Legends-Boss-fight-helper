@@ -75,7 +75,7 @@ const RosterCard = memo(function RosterCard({ language, hero, name, element, slo
         aria-pressed={Boolean(slot)}
         title={slot ? t('picker.clickToRemoveDoubleClick') : t('picker.clickToAddOrDrag')}>
         <PickerAvatar hero={hero} heroAvatar={heroAvatar} />
-        <span><strong>{element && <i className={`element-dot element-${element}`} />}{name}</strong>
+        <span><strong title={name}>{element && <i className={`element-dot element-${element}`} />}{name}</strong>
           <small>{`${hero.grade}★ · ${rarityName(language, hero.rarity)} · ${t('picker.lv', { level: hero.level })}${hero.empower ? ` · +${hero.empower}` : ''}`}</small>
           <small>{hero.power ? t('picker.power', { power: Math.round(hero.power) }) : ''}
             {place !== 'champions' && <b className="team-picker-place"> · {t(place === 'vault' ? 'picker.place.vault' : 'picker.place.reserve')}</b>}</small></span>
@@ -122,6 +122,7 @@ export function TeamPicker({ language, open, teamSize, bossMode, catalogRevision
   const [dataAttempt, setDataAttempt] = useState(0)
   const retryDataRef = useRef(false)
   const dataRevisionAttempts = useRef(new Set<string>())
+  const [filtersOpen, setFiltersOpen] = useState(true)
   const [profile, setProfile] = useState<RosterHero | null>(null)
   const [dropIndex, setDropIndex] = useState<number | null>(null)
   const [dragging, setDragging] = useState<DragSource['kind'] | null>(null)
@@ -446,7 +447,7 @@ export function TeamPicker({ language, open, teamSize, bossMode, catalogRevision
                     <button type="button" className="picker-slot-profile" onClick={() => setProfile(hero)}
                       aria-label={t('picker.openPositionProfile', { name: nameOf(hero.typeId), position: index + 1 })}>
                       <PickerAvatar hero={hero} heroAvatar={heroAvatar} />
-                      <small>{nameOf(hero.typeId)}</small>
+                      <small title={nameOf(hero.typeId)}>{nameOf(hero.typeId)}</small>
                     </button>
                     <span className="picker-slot-actions">
                       <button type="button" title={t('picker.moveLeft')} aria-label={t('picker.moveChampionLeft', { name: nameOf(hero.typeId), position: index + 1 })} disabled={index === 0} onClick={() => move(index, -1)}><ArrowLeft size={13} /></button>
@@ -467,8 +468,8 @@ export function TeamPicker({ language, open, teamSize, bossMode, catalogRevision
             </p>
           </div>
 
-          <div className="picker-body">
-            <aside className="picker-sidebar">
+          <div className={filtersOpen ? "picker-body" : "picker-body filters-closed"}>
+            <aside className="picker-sidebar" hidden={!filtersOpen}>
               <section><h4>{t('picker.stars')}</h4><div className="chip-group">
                 {chip(grades.size === 0, t('sim.all'), () => setGrades(new Set()), 'all')}
                 {[6, 5, 4, 3, 2, 1].map((grade) => chip(grades.has(grade), `${grade}★`, () => setGrades((current) => toggled(current, grade)), String(grade)))}
@@ -532,7 +533,10 @@ export function TeamPicker({ language, open, teamSize, bossMode, catalogRevision
               </div>
               <div className="picker-filter-summary">
                 <div className="picker-filter-summary-heading">
-                  <span>{t('picker.filterLogic')}</span>
+                  <button type="button" className="button ghost picker-clear" aria-expanded={filtersOpen}
+                    onClick={() => setFiltersOpen(value => !value)}>{t('ui.filters')} {filtersOpen ? '−' : '+'}</button>
+                  <span className="picker-match-count" role="status">{roster && t('picker.matches', { shownCount: shown.length, rosterCount: roster.length })}</span>
+                  <span className="filter-help" tabIndex={0} title={t('picker.filterLogic')} aria-label={t('picker.filterLogic')}><Info size={15} /></span>
                   <button type="button" className="button ghost picker-clear" onClick={resetFilters}>{t('picker.resetAllFilters')}</button>
                 </div>
                 {filterGroups.length > 0 && <div className="picker-conditions">
@@ -542,7 +546,6 @@ export function TeamPicker({ language, open, teamSize, bossMode, catalogRevision
                       aria-label={`${t('picker.remove')}: ${group.label} · ${entry.label}`} onClick={entry.remove}>{entry.label}<X size={12} /></button>)}
                   </span>)}
                 </div>}
-                <span className="picker-match-count" role="status">{roster && t('picker.matches', { shownCount: shown.length, rosterCount: roster.length })}</span>
               </div>
               <div className={`team-picker-list${dragging === 'slot' ? ' remove-target' : ''}`} ref={listRef}
                 aria-busy={roster === null}

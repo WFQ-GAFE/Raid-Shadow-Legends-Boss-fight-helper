@@ -1,6 +1,7 @@
+import { HeroAvatar } from './HeroAvatar'
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { effectName } from './effectNames'
-import { AlertTriangle, Skull, Sparkles, Users, Waves, X, Zap } from 'lucide-react'
+import { AlertTriangle, Skull, Users, Waves, X, Zap } from 'lucide-react'
 import { HoverCard } from './HoverCard'
 import { EffectGlyph, EffectSearch, type SearchOption } from './EffectSearch'
 import { backendText, hasMessage, translate, type MessageKey, type Translate, type UiLanguage, useI18n } from './i18n'
@@ -70,7 +71,10 @@ export function simulationResultParametersChanged(saved: { id: string; difficult
 
 export function simulationSamples(aggregate: { runs: number; finishedRuns: number; battleEndRuns?: number }, runs?: { status: string }[]) {
   const valid = aggregate.battleEndRuns ?? runs?.filter((run) => run.status === 'complete').length ?? 0
-  return { total: aggregate.runs, calculated: aggregate.finishedRuns, valid, hasValid: valid > 0 }
+  // An opening forecast that ended once its regroup was certain: no damage, and nothing went wrong.
+  const decided = Boolean(runs?.some((run) => run.status === 'decided'))
+    && Boolean(runs?.every((run) => run.status === 'complete' || run.status === 'decided'))
+  return { total: aggregate.runs, calculated: aggregate.finishedRuns, valid, hasValid: valid > 0, decided }
 }
 
 export function simulationHealthInput(value: string | null, defaultValue: number | undefined) {
@@ -92,7 +96,7 @@ export function SimulationReadFeedback({ resource, log = false }: { resource: { 
 export function SimulationSampleNote({ aggregate, runs }: { aggregate: { runs: number; finishedRuns: number; battleEndRuns?: number }; runs?: { status: string }[] }) {
   const { t } = useSim()
   const samples = simulationSamples(aggregate, runs)
-  if (samples.valid >= samples.total) return null
+  if (samples.valid >= samples.total || samples.decided) return null
   return <div className="simulation-sample-note"><p className={samples.hasValid ? 'muted' : 'simulation-warning'}>
     {t(samples.hasValid ? 'sim.sampleCounts' : 'sim.noValidSamples', samples)}</p></div>
 }
@@ -236,8 +240,7 @@ export function HeroIcon({ typeId, size = 'sm', title = true }: { typeId: number
   const { lang, heroes } = useSim()
   const hero = findHero(heroes, typeId)
   const canonical = hero?.typeId ?? typeId
-  const icon = <AssetImage className={`sim-icon hero ${size}`} sources={canonical ? [`/api/asset/hero/${canonical}`, `/hero-fallbacks/${canonical}.png`] : []}
-    fallback={<b>{hero?.name?.slice(0, 1) ?? '?'}</b>} />
+  const icon = <HeroAvatar hero={hero} typeId={canonical} className={`sim-icon hero ${size}`} />
   return title ? <HoverCard content={<strong>{heroName(lang, heroes, typeId)}</strong>}>{icon}</HoverCard> : icon
 }
 
@@ -367,9 +370,7 @@ export function EffectBadge({ effect: [typeId, turns, count, absorb], maxHp }: {
   </div>
   return <HoverCard content={card}>
     <span className={`sim-effect ${option?.group === '增益' ? 'buff' : option?.group === '减益' ? 'debuff' : ''}`}>
-      {option && option.iconReady !== false
-        ? <img src={`/api/asset/effect/${encodeURIComponent(option.icon)}`} alt="" loading="lazy" />
-        : <Sparkles size={11} />}
+      <EffectGlyph icon={option?.icon} ready={!!option && option.iconReady !== false} />
       {turns > 0 && <em>{turns}</em>}
       {count > 1 && <i>×{count}</i>}
     </span>
@@ -439,9 +440,7 @@ export function TrialCard({ id }: { id: number }) {
     <p>{description || t('sim.theTrialTextAppearsOnce')}</p>
     {trialEffects.length > 0 && <div className="hover-trial-effects">{trialEffects.map((effect) => {
       const option = effects.get(String(effect.id))
-      return <span key={effect.id}>{option && option.iconReady !== false
-        ? <img src={`/api/asset/effect/${encodeURIComponent(option.icon)}`} alt="" />
-        : <Sparkles size={11} />}{option ? effectName(option, lang) : effect.name}</span>
+      return <span key={effect.id}><EffectGlyph icon={option?.icon} ready={!!option && option.iconReady !== false} />{option ? effectName(option, lang) : effect.name}</span>
     })}</div>}
   </div>
 }
@@ -652,7 +651,8 @@ export function SimulationTeamButton({ team }: { team?: SimulationTeam | null })
       onClose={() => setOpen(false)}
       heroName={(typeId) => heroName(lang, heroes, typeId)}
       heroAvatar={(typeId) => <HeroIcon typeId={typeId} size="md" title={false} />}
-      skillName={(heroTypeId, skillTypeId) => skillName(lang, heroes, heroTypeId, skillTypeId)} />
+      skillName={(heroTypeId, skillTypeId) => skillOf(heroes, heroTypeId, skillTypeId)?.name ?? String(skillTypeId)}
+      skillSlot={(heroTypeId, skillTypeId) => skillOf(heroes, heroTypeId, skillTypeId)?.slot} />
   </>
 }
 
@@ -1232,8 +1232,14 @@ function ActionLogView<Row extends LogRow>({ rows, actors, runs, runIndex, setRu
         {runFacts && <div className="run-facts" role="status">{runFacts}</div>}
       </div>
       <div className="hero-filter">
-        <button className={hero === 0 ? 'active' : ''} onClick={() => setHero(0)}>{t('sim.all')}</button>
-        {team.map((typeId) => <button key={typeId} className={hero === typeId ? 'active' : ''} onClick={() => setHero(hero === typeId ? 0 : typeId)}><HeroIcon typeId={typeId} size="xs" /></button>)}
+        <button aria-pressed={hero === 0} className={hero === 0 ? 'active' : ''} onClick={() => setHero(0)}>{t('sim.all')}</button>
+        {team.map((typeId) => {
+          const name = heroName(lang, heroes, typeId)
+          return <button key={typeId} title={name} aria-label={name} aria-pressed={hero === typeId}
+            className={hero === typeId ? 'active' : ''} onClick={() => setHero(hero === typeId ? 0 : typeId)}>
+            <HeroIcon typeId={typeId} size="xs" title={false} /><span className="sim-filter-name" data-i18n-skip>{name}</span>
+          </button>
+        })}
       </div>
       {filters.map((filter) => <label key={filter.key}><input type="checkbox" checked={Boolean(active[filter.key])} onChange={(event) => setActive((current) => ({ ...current, [filter.key]: event.target.checked }))} />{filter.label}</label>)}
       <label><input type="checkbox" checked={showEnemy} onChange={(event) => setShowEnemy(event.target.checked)} />{enemyToggle}</label>

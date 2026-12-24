@@ -88,3 +88,53 @@ def test_action_health_says_whose_health_an_action_changed() -> None:
     assert action_health(raw) == [{"actorId": 1, "before": 50000, "after": 30000, "max": 50000},
                                   {"actorId": 2, "before": 0, "after": 25000, "max": 50000}]
     assert action_health(None) == [] and action_health([]) == []
+
+
+def test_an_engine_failure_is_repeated_once_with_the_engine_left_as_it_is() -> None:
+    import os
+
+    from simulation_common import KEEP_RESULT_SNAPSHOTS, engine_environment, repeats_engine_failure
+
+    calls: list[dict] = []
+    outcomes = [{"status": "unknown", "reason": "isolated_engine_failed"}, {"status": "complete", "reason": None}]
+
+    @repeats_engine_failure
+    def run(name, *, engine=None, keep_result_snapshots=False):
+        calls.append({"name": name, "engine": engine, "keep": keep_result_snapshots})
+        return dict(outcomes[len(calls) - 1])
+
+    result = run("battle", engine="prestarted")
+    assert result["status"] == "complete" and result["repeatedAfter"] == "isolated_engine_failed"
+    assert calls == [{"name": "battle", "engine": "prestarted", "keep": False},
+                     {"name": "battle", "engine": None, "keep": True}]
+    # A battle that worked, or stopped for a reason of its own, runs once.
+    for outcome in ({"status": "complete", "reason": None}, {"status": "stuck", "reason": "no_matching_rule"},
+                    {"status": "unknown", "reason": "simulation_timeout"}):
+        calls.clear()
+        outcomes[0] = outcome
+        assert run("battle") == outcome and len(calls) == 1
+    # The engine fails again with its snapshots: that failure stands.
+    calls.clear()
+    outcomes[:] = [{"reason": "probe_report_missing:x"}, {"reason": "isolated_engine_failed"}]
+    assert run("battle")["reason"] == "isolated_engine_failed" and len(calls) == 2
+    assert engine_environment(False) is None
+    assert engine_environment(True)[KEEP_RESULT_SNAPSHOTS] == "1" and len(engine_environment(True)) > 1
+    assert KEEP_RESULT_SNAPSHOTS not in os.environ
+
+
+def test_live_damage_agrees_with_the_simulation_or_is_one_action_behind() -> None:
+    from simulation_common import damage_checked, damage_parity, decision_damage_parity
+
+    assert damage_parity(3_527_200.0, 3_527_205, 3_485_599) == "equal"  # the counter shows six digits
+    assert damage_parity(456_902, 481_515, 240_220) == "behind"
+    assert damage_parity(240_220, 481_515, 240_220) == "behind"
+    assert damage_parity(100_000, 481_515, 240_220) == "differs"  # more than one action behind
+    assert damage_parity(713_700, 0, 0) == "differs"  # ahead of the simulation: never the same battle
+    assert damage_parity(None, 5, 0) is None and damage_parity(5, None, 0) is None and damage_parity(True, 5, 0) is None
+    decisions = [{"turn": 1, "damage": 0}, {"turn": 3, "damage": 500_000}, {"turn": 4, "damage": 900_000}]
+    assert decision_damage_parity(decisions, 3, 500_010) == "equal"
+    assert decision_damage_parity(decisions, 4, 600_000) == "behind"
+    assert decision_damage_parity(decisions, 4, 100) == "differs"
+    assert decision_damage_parity(decisions, 2, 100) is None  # a turn the simulation did not decide
+    assert not damage_checked(decisions, {1: {"turn": 1, "damage": 0}, 4: {"turn": 4, "damage": 600_000}})
+    assert damage_checked(decisions, {1: {"turn": 1, "damage": 0}, 3: {"turn": 3, "damage": 500_000}})

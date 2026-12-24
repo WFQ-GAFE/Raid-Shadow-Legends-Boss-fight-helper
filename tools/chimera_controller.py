@@ -55,8 +55,10 @@ CANONICAL_TRIAL_RECIPE_DIFFICULTY_ID = 5
 COMMAND_ACK_TIMEOUT_SECONDS = 3.0
 COMMAND_CONFIRM_TIMEOUT_SECONDS = 45.0
 LIFECYCLE_START_BATTLE = 1
-LIFECYCLE_FREE_REGROUP = 2
+# 2 was a second regroup step, retired in 1.1.7 (see submit_free_regroup).
 LIFECYCLE_PREPARE_FREE_REGROUP = 3
+# How long the game may take from the cancel request to the team screen.
+REGROUP_EXIT_SECONDS = 15.0
 LIFECYCLE_REFRESH_TEAM_SELECTION = 4
 LIFECYCLE_SELECT_HEROES = 5
 LIFECYCLE_RESTART_HYDRA_RESULT = 6
@@ -720,7 +722,7 @@ class SkillCapabilityMemory:
             return False
         payload = self.payload()
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")  # controllers run side by side
         temporary.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
@@ -1148,10 +1150,6 @@ def validate_strategy_config(
         or minimum_damage < 0
     ):
         raise ValueError(ui_text("ctl.minimumDamageInvalid"))
-    for key in ("maxRegroupRetries",):
-        value = objectives.get(key, 10)
-        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-            raise ValueError(ui_text("ctl.keyNotNegativeTop", key=key))
     if boss_mode == "chimera":
         behavior = objectives.get(
             "onMandatoryTrialImpossible", "free_regroup_and_retry_manual"
@@ -1493,7 +1491,7 @@ def archive_rotation_catalog_if_changed(
             changed = True
         if changed:
             path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = path.with_suffix(path.suffix + ".tmp")
+            temporary = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")  # controllers run side by side
             temporary.write_text(
                 json.dumps(archive, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
@@ -2817,11 +2815,131 @@ def match_condition_tree(
     return not matched if node.get("negate") is True else matched
 
 
+def _rotation_identity_value(state: dict[str, Any], key: str) -> Any:
+    identity = state.get("rotationIdentity")
+    return identity.get(key) if isinstance(identity, dict) else None
+
+
+# What each condition key of a rule compares, read only when a rule tests it:
+# matches() runs for every rule at every decision of a simulated battle.
+_EQUALITY_FIELDS: dict[str, Callable[[dict[str, Any], dict[str, Any], dict[str, Any], Any], Any]] = {
+    "form": lambda state, battle, chimera, boss: chimera.get("currentForm"),
+    "activeHeroTypeId": lambda state, battle, chimera, boss: state.get("activeHeroTypeId"),
+    "activeHeroFormIndex": lambda state, battle, chimera, boss: state.get("activeHeroFormIndex"),
+    "activeHeroIsMetamorph": lambda state, battle, chimera, boss: state.get("activeHeroIsMetamorph"),
+    "activeHeroIsTransformed": lambda state, battle, chimera, boss: state.get("activeHeroIsTransformed"),
+    "transformationReady": lambda state, battle, chimera, boss: select_transform_skill(state) is not None,
+    "round": lambda state, battle, chimera, boss: battle.get("round"),
+    "turn": lambda state, battle, chimera, boss: battle.get("turn"),
+    "playerTurnCount": lambda state, battle, chimera, boss: battle.get("playerTurnCount"),
+    "chimeraTurnCount": lambda state, battle, chimera, boss: chimera.get("turnCount"),
+    "activeHeroTurnCount": lambda state, battle, chimera, boss: state.get("activeHeroTurnCount"),
+    "targetHeadTypeId": lambda state, battle, chimera, boss: canonical_hydra_head_type_id(boss) if boss else None,
+    "targetHeadState": lambda state, battle, chimera, boss: boss.get("headState") if boss else None,
+    "allianceDifficultyId": lambda state, battle, chimera, boss: state.get("allianceChimeraDifficultyId"),
+    "chimeraStageId": lambda state, battle, chimera, boss: state.get("chimeraStageId"),
+    "stageRotationIndex": lambda state, battle, chimera, boss: current_stage_rotation_index(state),
+    "nextForm": lambda state, battle, chimera, boss: next_chimera_form(state),
+    "catalogFingerprint": lambda state, battle, chimera, boss: _rotation_identity_value(state, "catalogFingerprint"),
+    "trialDefinitionFingerprint": lambda state, battle, chimera, boss: _rotation_identity_value(
+        state, "trialDefinitionFingerprint"),
+    "rewardRotationFingerprint": lambda state, battle, chimera, boss: _rotation_identity_value(
+        state, "rewardRotationFingerprint"),
+    "attributeRotationFingerprint": lambda state, battle, chimera, boss: _rotation_identity_value(
+        state, "attributeRotationFingerprint"),
+}
+
+
+def _at_least(actual: Any, wanted: Any) -> bool:
+    return actual >= wanted
+
+
+def _at_most(actual: Any, wanted: Any) -> bool:
+    return actual <= wanted
+
+
+def _below(actual: Any, wanted: Any) -> bool:
+    return actual < wanted
+
+
+# key -> (value(state, battle, chimera, heroes, bosses, active, boss), comparison with the rule's number)
+_COMPARISONS: dict[str, tuple[Callable[..., Any], Callable[[Any, Any], bool]]] = {
+    "turnAtLeast": (lambda state, battle, chimera, heroes, bosses, active, boss: battle.get("turn"), _at_least),
+    "turnAtMost": (lambda state, battle, chimera, heroes, bosses, active, boss: battle.get("turn"), _at_most),
+    "chimeraTurnAtLeast": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: chimera.get("turnCount"), _at_least),
+    "chimeraTurnAtMost": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: chimera.get("turnCount"), _at_most),
+    "activeHeroHpPctBelow": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: active.get("healthPct") if active else None,
+        _below),
+    "bossHpPctBelow": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: boss.get("healthPct") if boss else None, _below),
+    "currentDamageAtLeast": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: battle.get("currentDamage"), _at_least),
+    "currentDamageBelow": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: battle.get("currentDamage"), _below),
+    "hydraHeadCountAtLeast": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: sum(
+            item.get("dead") is not True for item in bosses), _at_least),
+    "hydraHeadCountAtMost": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: sum(
+            item.get("dead") is not True for item in bosses), _at_most),
+    "devouringHeadsAtLeast": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: sum(
+            hydra_head_is_devouring(item) for item in bosses), _at_least),
+    "exposedNecksAtLeast": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: sum(
+            hydra_head_is_exposed_neck(item) for item in bosses), _at_least),
+    "targetHeadDigestionTurnsAtLeast": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: boss.get("digestionTurns") if boss else None,
+        _at_least),
+    "targetHeadDigestionTurnsAtMost": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: boss.get("digestionTurns") if boss else None,
+        _at_most),
+    "bossEffectSlotsAtLeast": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: effect_count(boss), _at_least),
+    "bossEffectSlotsAtMost": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: effect_count(boss), _at_most),
+    "activeHeroEffectSlotsAtLeast": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: effect_count(active), _at_least),
+    "activeHeroEffectSlotsAtMost": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: effect_count(active), _at_most),
+    "anyAllyEffectSlotsAtLeast": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: max(
+            (effect_count(hero) for hero in heroes), default=0), _at_least),
+    "allAlliesEffectSlotsAtMost": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: max(
+            (effect_count(hero) for hero in heroes), default=0), _at_most),
+    "deadAlliesAtLeast": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: sum(
+            hero.get("dead") is True for hero in heroes), _at_least),
+    "livingAlliesAtLeast": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: sum(
+            hero.get("dead") is not True for hero in heroes), _at_least),
+    "turnsUntilFormChangeAtLeast": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: turns_until_form_change(state), _at_least),
+    "turnsUntilFormChangeAtMost": (
+        lambda state, battle, chimera, heroes, bosses, active, boss: turns_until_form_change(state), _at_most),
+}
+
+# The conditions on trial states, all read from the Boss's trial list.
+_TRIAL_CONDITION_KEYS = frozenset({
+    "completedTrialsAll", "completedTrialsAny", "incompleteTrialsAll", "startedTrialsAll", "startedTrialsAny",
+    "activeTrialsAll", "activeTrialsAny", "eligibleTrialsAll", "eligibleTrialsAny", "lockedTrialsAny",
+    "possibleTrialsAll", "impossibleTrialsAny", "trialProgressAtLeast", "trialProgressBelow"})
+
+
 def matches(when: dict[str, Any], state: dict[str, Any]) -> bool:
     if not isinstance(when, dict) or any(
         not isinstance(key, str) or key not in SUPPORTED_CONDITION_KEYS
         for key in when
     ):
+        return False
+    # Most rules name another champion: settle those before reading anything else.
+    if "activeHeroTypeId" in when and champion_type_id(state.get("activeHeroTypeId")) not in [
+        champion_type_id(value) for value in as_list(when["activeHeroTypeId"])
+    ]:
         return False
     battle = state.get("battle", {})
     chimera = state.get("chimera", {})
@@ -2832,153 +2950,28 @@ def matches(when: dict[str, Any], state: dict[str, Any]) -> bool:
         None,
     )
     boss = current_boss(state)
-    trials = trial_status_by_id(state)
 
-    equality_fields = {
-        "form": chimera.get("currentForm"),
-        "activeHeroTypeId": state.get("activeHeroTypeId"),
-        "activeHeroFormIndex": state.get("activeHeroFormIndex"),
-        "activeHeroIsMetamorph": state.get("activeHeroIsMetamorph"),
-        "activeHeroIsTransformed": state.get("activeHeroIsTransformed"),
-        "transformationReady": select_transform_skill(state) is not None,
-        "round": battle.get("round"),
-        "turn": battle.get("turn"),
-        "playerTurnCount": battle.get("playerTurnCount"),
-        "chimeraTurnCount": chimera.get("turnCount"),
-        "activeHeroTurnCount": state.get("activeHeroTurnCount"),
-        "targetHeadTypeId": canonical_hydra_head_type_id(boss) if boss else None,
-        "targetHeadState": boss.get("headState") if boss else None,
-        "allianceDifficultyId": state.get("allianceChimeraDifficultyId"),
-        "chimeraStageId": state.get("chimeraStageId"),
-        "stageRotationIndex": current_stage_rotation_index(state),
-        "nextForm": next_chimera_form(state),
-        "catalogFingerprint": (
-            state.get("rotationIdentity", {}).get("catalogFingerprint")
-            if isinstance(state.get("rotationIdentity"), dict)
-            else None
-        ),
-        "trialDefinitionFingerprint": (
-            state.get("rotationIdentity", {}).get("trialDefinitionFingerprint")
-            if isinstance(state.get("rotationIdentity"), dict)
-            else None
-        ),
-        "rewardRotationFingerprint": (
-            state.get("rotationIdentity", {}).get("rewardRotationFingerprint")
-            if isinstance(state.get("rotationIdentity"), dict)
-            else None
-        ),
-        "attributeRotationFingerprint": (
-            state.get("rotationIdentity", {}).get("attributeRotationFingerprint")
-            if isinstance(state.get("rotationIdentity"), dict)
-            else None
-        ),
-    }
-    for key, actual in equality_fields.items():
-        expected = as_list(when[key]) if key in when else []
+    for key in when:
+        read = _EQUALITY_FIELDS.get(key)
+        if read is None:
+            continue
+        actual = read(state, battle, chimera, boss)
+        expected = as_list(when[key])
         if key in {"form", "nextForm"}:
             actual = canonical_chimera_form(actual)
             expected = [canonical_chimera_form(value) for value in expected]
         elif key == "activeHeroTypeId":
             actual = champion_type_id(actual)
             expected = [champion_type_id(value) for value in expected]
-        if key in when and actual not in expected:
+        if actual not in expected:
             return False
 
-    comparisons = {
-        "turnAtLeast": (battle.get("turn"), lambda a, b: a >= b),
-        "turnAtMost": (battle.get("turn"), lambda a, b: a <= b),
-        "chimeraTurnAtLeast": (
-            chimera.get("turnCount"),
-            lambda a, b: a >= b,
-        ),
-        "chimeraTurnAtMost": (
-            chimera.get("turnCount"),
-            lambda a, b: a <= b,
-        ),
-        "activeHeroHpPctBelow": (
-            active.get("healthPct") if active else None,
-            lambda a, b: a < b,
-        ),
-        "bossHpPctBelow": (
-            boss.get("healthPct") if boss else None,
-            lambda a, b: a < b,
-        ),
-        "currentDamageAtLeast": (
-            battle.get("currentDamage"),
-            lambda a, b: a >= b,
-        ),
-        "currentDamageBelow": (
-            battle.get("currentDamage"),
-            lambda a, b: a < b,
-        ),
-        "hydraHeadCountAtLeast": (
-            sum(item.get("dead") is not True for item in bosses),
-            lambda a, b: a >= b,
-        ),
-        "hydraHeadCountAtMost": (
-            sum(item.get("dead") is not True for item in bosses),
-            lambda a, b: a <= b,
-        ),
-        "devouringHeadsAtLeast": (
-            sum(
-                hydra_head_is_devouring(item)
-                for item in bosses
-            ),
-            lambda a, b: a >= b,
-        ),
-        "exposedNecksAtLeast": (
-            sum(
-                hydra_head_is_exposed_neck(item)
-                for item in bosses
-            ),
-            lambda a, b: a >= b,
-        ),
-        "targetHeadDigestionTurnsAtLeast": (
-            boss.get("digestionTurns") if boss else None,
-            lambda a, b: a >= b,
-        ),
-        "targetHeadDigestionTurnsAtMost": (
-            boss.get("digestionTurns") if boss else None,
-            lambda a, b: a <= b,
-        ),
-        "bossEffectSlotsAtLeast": (effect_count(boss), lambda a, b: a >= b),
-        "bossEffectSlotsAtMost": (effect_count(boss), lambda a, b: a <= b),
-        "activeHeroEffectSlotsAtLeast": (
-            effect_count(active),
-            lambda a, b: a >= b,
-        ),
-        "activeHeroEffectSlotsAtMost": (
-            effect_count(active),
-            lambda a, b: a <= b,
-        ),
-        "anyAllyEffectSlotsAtLeast": (
-            max((effect_count(hero) for hero in heroes), default=0),
-            lambda a, b: a >= b,
-        ),
-        "allAlliesEffectSlotsAtMost": (
-            max((effect_count(hero) for hero in heroes), default=0),
-            lambda a, b: a <= b,
-        ),
-        "deadAlliesAtLeast": (
-            sum(hero.get("dead") is True for hero in heroes),
-            lambda a, b: a >= b,
-        ),
-        "livingAlliesAtLeast": (
-            sum(hero.get("dead") is not True for hero in heroes),
-            lambda a, b: a >= b,
-        ),
-        "turnsUntilFormChangeAtLeast": (
-            turns_until_form_change(state),
-            lambda a, b: a >= b,
-        ),
-        "turnsUntilFormChangeAtMost": (
-            turns_until_form_change(state),
-            lambda a, b: a <= b,
-        ),
-    }
-    for key, (actual, operation) in comparisons.items():
-        if key not in when:
+    for key in when:
+        comparison = _COMPARISONS.get(key)
+        if comparison is None:
             continue
+        read, operation = comparison
+        actual = read(state, battle, chimera, heroes, bosses, active, boss)
         wanted = when[key]
         if (
             not isinstance(actual, (int, float))
@@ -3109,6 +3102,9 @@ def matches(when: dict[str, Any], state: dict[str, Any]) -> bool:
         ):
             return False
 
+    if _TRIAL_CONDITION_KEYS.isdisjoint(when):
+        return True
+    trials = trial_status_by_id(state)
     completed_ids = {
         trial_id
         for trial_id, trial in trials.items()
@@ -4104,27 +4100,26 @@ def start_first_battle_if_ready(
     raise RuntimeError(ui_text("ctl.startNotConfirmed", label=label))
 
 
-def regroup_reached_team_screen(
+def regroup_left_battle(
     ipc: AgentIpc,
     *,
     session_id: int,
     battle_context: int,
-    deadline: float,
-    settle_seconds: float = 5.0,
-) -> bool:
-    """True once the team screen appears after the game left the battle on its own.
+    seconds: float,
+) -> str | None:
+    """Waits for the team screen after a regroup was requested: None once it is there, the
+    screen the game went to instead (a result, another battle), or "timeout".
 
-    Between the battle exit and the team screen the game is briefly on no screen
-    (or still on the finished battle). Any other screen (a result, another battle)
-    means this was not the regroup.
+    Between the battle and the team screen the game is briefly on no screen, or still
+    on the battle that is finishing.
     """
-    settle_deadline = min(deadline, time.monotonic() + settle_seconds)
+    deadline = time.monotonic() + seconds
     while True:
         require_takeover_active(ipc, session_id)
         lifecycle = ipc.lifecycle() or {}
         screen = lifecycle.get("screen")
         if screen == "team_selection":
-            return True
+            return None
         battle = lifecycle.get("battle")
         same_battle = (
             screen == "battle"
@@ -4132,9 +4127,9 @@ def regroup_reached_team_screen(
             and battle.get("context") == battle_context
         )
         if screen != "unknown" and not same_battle:
-            return False
-        if time.monotonic() >= settle_deadline:
-            return False
+            return str(screen)
+        if time.monotonic() >= deadline:
+            return "timeout"
         time.sleep(0.02)
 
 
@@ -4146,6 +4141,13 @@ def submit_free_regroup(
     session_id: int,
     nonce: int = LIFECYCLE_FREE_REGROUP_NONCE,
 ) -> dict[str, Any]:
+    """Asks the game to cancel the battle (what its own "cancel battle" button does) and
+    waits until it is back on the team screen.
+
+    The game finishes a cancelled battle by itself: once the server has validated the
+    battle, its finish flow sends the cancel and opens the team screen. Until 1.1.7 a second
+    request repeated that last step; it never ran on current games and is gone.
+    """
     lifecycle = ipc.lifecycle()
     battle = lifecycle.get("battle", {}) if isinstance(lifecycle, dict) else {}
     context = battle.get("context") if isinstance(battle, dict) else None
@@ -4176,51 +4178,13 @@ def submit_free_regroup(
     if not preparation_ack or preparation_ack.get("status") != "submitted":
         reason = preparation_ack.get("reason") if preparation_ack else ui_text("ctl.ackTimeout")
         raise RuntimeError(ui_text("ctl.regroupPrepFailed", reason=reason))
-
-    deadline = time.monotonic() + 15.0
-    attempt = 0
-    while time.monotonic() < deadline:
-        require_takeover_active(ipc, session_id)
-        current_lifecycle = ipc.lifecycle() or {}
-        if current_lifecycle.get("screen") == "team_selection":
-            return preparation_ack
-        attempt += 1
-        execute_nonce = lifecycle_nonce(nonce, 1 + attempt)
-        result = queue_lifecycle_command(
-            pid,
-            agent,
-            session_id=session_id,
-            context=context,
-            action=LIFECYCLE_FREE_REGROUP,
-            nonce=execute_nonce,
-        )
-        if not result.get("queued"):
-            raise RuntimeError(ui_text("ctl.regroupRejected", result=result))
-        acknowledgement = wait_for_command_ack(
-            ipc,
-            session_id=session_id,
-            nonce=execute_nonce,
-            timeout_seconds=2.0,
-        )
-        if acknowledgement and acknowledgement.get("status") == "submitted":
-            return acknowledgement
-        reason = acknowledgement.get("reason") if acknowledgement else ui_text("ctl.ackTimeout")
-        # Some server responses finish the regroup between queueing action 2
-        # and its main-thread guard. In that race the old battle context is
-        # correctly rejected, but arrival at a verified team screen is the
-        # successful terminal state of the regroup. The team screen can follow
-        # the battle exit by up to ~0.2 s, so wait for it to settle.
-        if reason == "battle_context_changed" and regroup_reached_team_screen(
-            ipc, session_id=session_id, battle_context=context, deadline=deadline
-        ):
-            return preparation_ack
-        if reason not in {
-            "free_regroup_not_prepared",
-            "free_regroup_guard_failed",
-        }:
-            raise RuntimeError(ui_text("ctl.regroupUnsafe", reason=reason))
-        time.sleep(0.1)
-    raise RuntimeError(ui_text("ctl.regroupExitTimeout"))
+    elsewhere = regroup_left_battle(ipc, session_id=session_id, battle_context=context,
+                                    seconds=REGROUP_EXIT_SECONDS)
+    if elsewhere is None:
+        return preparation_ack
+    if elsewhere == "timeout":
+        raise RuntimeError(ui_text("ctl.regroupExitTimeout"))
+    raise RuntimeError(ui_text("ctl.regroupUnsafe", reason=f"screen_{elsewhere}"))
 
 
 def refresh_team_selection(
@@ -4840,13 +4804,6 @@ def result_screen_reached(
             return True
 
         used = int(runtime.get("regroupRetries", 0))
-        maximum = int(objectives.get("maxRegroupRetries", 10))
-        if maximum > 0 and used >= maximum:
-            print(
-                ui_text("ctl.chimeraRegroupLimit", maximum=maximum),
-                flush=True,
-            )
-            return True
         if pid is None or agent is None or session_id <= 0:
             raise RuntimeError(ui_text("ctl.chimeraNoSession"))
 
@@ -4903,13 +4860,6 @@ def result_screen_reached(
         return True
 
     used = int(runtime.get("regroupRetries", 0))
-    maximum = int(objectives.get("maxRegroupRetries", 10))
-    if maximum > 0 and used >= maximum:
-        print(
-            ui_text("ctl.hydraRegroupLimit", damage=damage_text(damage), damage2=damage_text(minimum_damage), maximum=maximum),
-            flush=True,
-        )
-        return True
     if pid is None or agent is None or session_id <= 0:
         raise RuntimeError(ui_text("ctl.hydraNoSession"))
 
@@ -7775,14 +7725,11 @@ def request_chimera_regroup_retry(
     runtime_state: dict[str, Any] | None,
     boss_mode: str = "chimera",
 ) -> None:
-    """Use the single verified in-battle regroup/restart path and budget."""
+    """Use the single verified in-battle regroup/restart path."""
     objectives = config.get("objectives", {})
     objective_config = objectives if isinstance(objectives, dict) else {}
     runtime = runtime_state if runtime_state is not None else {}
     used = int(runtime.get("regroupRetries", 0))
-    maximum = int(objective_config.get("maxRegroupRetries", 10))
-    if maximum > 0 and used >= maximum:
-        raise RuntimeError(ui_text("ctl.regroupLimitStop", maximum=maximum))
     prestart_forecast_engine(config, state.get("pid"), boss_mode)
     free_regroup_and_retry_manual(
         ipc,
@@ -8389,6 +8336,16 @@ def main() -> int:
             if not header.get("ready"):
                 print(ui_text("ctl.agentMismatch", header=header), flush=True)
                 return 5
+            # The agent looked up, by name, every game field it reads from memory. One it
+            # could not find means a game it was not written for: commands would act on
+            # something else.
+            layout = (raw_ipc.lifecycle() or {}).get("layout")
+            if isinstance(layout, dict):
+                emit_telemetry(lifecycle={"event": "agent_layout", "layout": pick(layout, ("checked", "ok", "moved", "missing"))})
+                if layout.get("checked") is True and layout.get("ok") is not True:
+                    print(ui_text("ctl.agentLayoutMismatch",
+                                  fields=", ".join(str(item) for item in layout.get("missing") or [])), flush=True)
+                    return 5
             binding = account_binding(ipc.account(), args.pid)
             if args.account_name is not None and args.account_name != binding.account_name:
                 print(

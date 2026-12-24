@@ -1634,6 +1634,12 @@ def ensure_icon_cache() -> dict[str, Path]:
 # Sprite families for the team preview; set and blessing sprites carry the
 # names of the game's own icon URLs ("UI/Sets/Protection" -> "Protection").
 TEAM_ICON_BUNDLES = {
+    "market": "BmiIcons",
+    "currency": "ResourceIcons",
+    "material": "Relics",
+    "forge": "ForgeResourceIcons",
+    "soul": "DoubleAscendResourceIcons",
+    "bonus": "Icons",
     "set": "ArtifactSets",
     "blessing": "BlessingIcon",
     "mastery": "MasteryIcons",

@@ -142,6 +142,29 @@ def test_check_download_stage_and_swap_in_place():
         assert AppUpdater("1.2.0", data, exe).snapshot()["installed"] is None
 
 
+def test_the_restarted_version_reads_its_own_files():
+    """2026-11-13: 1.1.6 handed its resource folder (deleted once it exits) to the updated exe,
+    which then found no agent and crashed. The restart leaves it out, and a packaged exe ignores
+    an inherited one."""
+    from unittest.mock import patch
+
+    import chimera_web
+
+    started = {}
+    with patch.dict(app_update.os.environ, {"CHIMERA_RESOURCE_ROOT": r"C:\Temp\_MEI_old", "RSL_UPDATE_FEED": "x"}), \
+            patch.object(app_update.subprocess, "Popen", side_effect=lambda *a, **k: started.update(k)):
+        AppUpdater.restart(Path("RSL-Boss-helper.exe"), 4242)
+    assert "CHIMERA_RESOURCE_ROOT" not in started["env"]
+    assert started["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1" and started["env"]["RSL_UPDATE_FEED"] == "x"
+
+    inherited = {"CHIMERA_RESOURCE_ROOT": r"C:\Temp\_MEI_old"}
+    chimera_web.resource_root_environment(True, Path(r"C:\Temp\_MEI_new"), inherited)
+    assert inherited["CHIMERA_RESOURCE_ROOT"] == r"C:\Temp\_MEI_new"
+    from_source = {"CHIMERA_RESOURCE_ROOT": r"D:\resources"}
+    chimera_web.resource_root_environment(False, Path(r"C:\project"), from_source)
+    assert from_source["CHIMERA_RESOURCE_ROOT"] == r"D:\resources"
+
+
 def test_a_download_that_fails_the_digest_is_dropped():
     payload = b"MZ" + b"tampered" * 100
     with tempfile.TemporaryDirectory() as folder:

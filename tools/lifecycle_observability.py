@@ -5,6 +5,7 @@ from decision_observability import decision_context, emit_telemetry, pick
 EVENT_KEYS = ('sequence', 'observedAtTick', 'reason', 'screen', 'takeoverState',
               'battleGeneration', 'battleVerified', 'battleFinished', 'finishedReadStatus', 'dialogOpen', 'openedAtTick',
               'uiEpoch', 'resultGenerationRetired')
+ACK_KEYS = ('type', 'sessionId', 'nonce', 'action', 'status', 'reason', 'observedAtTick')
 
 
 class ObservedIpc:
@@ -16,9 +17,38 @@ class ObservedIpc:
         self.terminal_key = None
         self.last_sequence = None
         self.missing_terminal_key = None
+        self.ack_key = None
+        self.last_diagnostic = None
 
     def __getattr__(self, name):
         return getattr(self.ipc, name)
+
+    def acknowledgement(self):
+        """The agent's answer to the last command, logged once: every answer to a screen action
+        (start, regroup, refresh) and any skill command it did not accept. Why a regroup was
+        refused could otherwise only be guessed from the times of the screen changes."""
+        acknowledgement = self.ipc.acknowledgement()
+        if isinstance(acknowledgement, dict):
+            key = tuple(acknowledgement.get(name) for name in ('sessionId', 'nonce', 'status', 'reason', 'observedAtTick'))
+            if key != self.ack_key:
+                self.ack_key = key
+                if acknowledgement.get('type') == 'lifecycle_ack' or acknowledgement.get('status') != 'submitted':
+                    self.emit(lifecycle={'event': 'command_ack', 'acknowledgement': pick(acknowledgement, ACK_KEYS)})
+                    self.note_diagnostic()
+        return acknowledgement
+
+    def note_diagnostic(self):
+        """The agent's diagnostic line, logged when it changes (the agent keeps only its last one)."""
+        read = getattr(self.ipc, 'diagnostic', None)
+        if read is None:
+            return
+        try:
+            text = read()
+        except (ValueError, OSError):
+            return
+        if isinstance(text, str) and text and text != self.last_diagnostic:
+            self.last_diagnostic = text
+            self.emit(lifecycle={'event': 'agent_diagnostic', 'message': text[:600]})
 
     def lifecycle(self):
         lifecycle = self.ipc.lifecycle()
@@ -46,6 +76,7 @@ class ObservedIpc:
             self.emit(lifecycle={'event': 'native_transition', 'agentInstanceId': instance,
                                  'observation': pick(event, EVENT_KEYS)})
             self.cursor = event['sequence']
+        self.note_diagnostic()
         self.emit(lifecycle={'event': 'lifecycle_observed', 'agentInstanceId': instance,
             'observation': pick(lifecycle, ('sequence', 'observedAtTick', 'reason', 'screen',
                 'takeoverState', 'battleGeneration', 'resultConfirmationAvailable')),

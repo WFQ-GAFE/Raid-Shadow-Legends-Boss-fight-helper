@@ -25,7 +25,8 @@ import chimera_controller as controller
 from hydra_forecast import ForecastError, _command_line, evaluate_conditions, mark_stream, swallow_stream
 from hydra_offline_policy import HydraOfflinePolicySession
 from simulation_common import (action_health, action_uses, attach_target_misses, battle_snapshot, decision_rule_index,
-                               opening_stats, stuck_report, target_misses)
+                               engine_creation_flags, engine_environment, opening_stats, repeats_engine_failure,
+                               stuck_report, target_misses)
 
 
 SCHEMA = 1
@@ -74,14 +75,18 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+@repeats_engine_failure
 def run_simulation(probe: Path, packed_input: Path, strategy: dict[str, Any], *,
                    seed: int | None = None,
                    capability_memory: controller.SkillCapabilityMemory | None = None,
                    team_selection: dict[str, Any] | None = None,
                    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
                    cancel: threading.Event | None = None,
-                   on_progress: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
-    """One isolated original-engine Hydra battle driven by the strategy."""
+                   on_progress: Callable[[dict[str, Any]], None] | None = None,
+                   keep_result_snapshots: bool = False,
+                   background: bool = False) -> dict[str, Any]:
+    """One isolated original-engine Hydra battle driven by the strategy.
+    ``background``: one of several run beside a game in play (below normal priority)."""
     started = time.monotonic()
     result: dict[str, Any] = {"schema": SCHEMA, "type": "hydra_strategy_simulation", "status": "unknown",
                               "reason": None, "requestedSeed": seed, "decisions": [], "marks": []}
@@ -95,7 +100,7 @@ def run_simulation(probe: Path, packed_input: Path, strategy: dict[str, Any], *,
     try:
         session = HydraSimulationSession(
             strategy, capability_memory=copy.deepcopy(capability_memory) if capability_memory else None,
-            team_selection=team_selection)
+            team_selection=team_selection, owns_states=True)
     except ValueError as error:
         result["reason"] = str(error)
         return result
@@ -103,7 +108,7 @@ def run_simulation(probe: Path, packed_input: Path, strategy: dict[str, Any], *,
     process = subprocess.Popen(
         [str(probe), "forecast", str(packed_input), parameter],
         cwd=str(probe.parent), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        creationflags=engine_creation_flags(background), env=engine_environment(keep_result_snapshots))
     stderr_chunks: list[bytes] = []
     drain = threading.Thread(target=lambda: stderr_chunks.append(process.stderr.read()), daemon=True)
     drain.start()
@@ -255,7 +260,11 @@ def forecast_run(forecast: dict[str, Any]) -> dict[str, Any] | None:
                    "turns": forecast.get("engineTurns") or []},
         "elapsedSeconds": forecast.get("elapsedSeconds"),
     }
-    return _settle(result)
+    settled = _settle(result)
+    if forecast.get("decidedEarly") and (settled.get("engine") or {}).get("stopReason") == "policy_stopped":
+        # Ended once the regroup was certain: played far enough, not stuck or broken.
+        settled["status"], settled["reason"] = "decided", None
+    return settled
 
 
 def battle_report(record_id: str, strategy: dict[str, Any], provenance: dict[str, Any], capture_id: str,
@@ -306,12 +315,14 @@ def devour_verdict(result: dict[str, Any], strategy: dict[str, Any]) -> dict[str
     conditions = objectives.get("devourOrderRetryConditions") or []
     minimum = objectives.get("minimumDamage") or 0
     engine = result.get("engine") or {}
-    forecast = {"status": "complete" if result.get("status") == "complete" else "incomplete",
+    decided = result.get("status") == "decided"
+    forecast = {"status": "complete" if result.get("status") in ("complete", "decided") else "incomplete",
                 "reason": result.get("reason"), "marks": result.get("marks") or [],
                 "swallows": result.get("swallows"),
                 "hydraDamage": engine.get("hydraDamage"), "turn": engine.get("turn"),
                 "effectiveMaxTurnsInBattle": engine.get("effectiveMaxTurnsInBattle"),
-                "horizon": "battle_finished" if engine.get("stopReason") == "battle_finished" else "turn_limit"}
+                "horizon": ("battle_finished" if engine.get("stopReason") == "battle_finished"
+                            else "decided" if decided else "turn_limit")}
     return evaluate_conditions(conditions if isinstance(conditions, list) else [], forecast,
                                minimum if isinstance(minimum, (int, float)) and not isinstance(minimum, bool) else 0)
 
@@ -351,7 +362,11 @@ def summarize_run(result: dict[str, Any], strategy: dict[str, Any]) -> dict[str,
         "status": result.get("status"), "reason": result.get("reason"),
         "turn": engine.get("turn"), "hydraTurns": next((item.get("hydraTurns") for item in reversed(decisions)
                                                        if isinstance(item.get("hydraTurns"), int)), None),
-        "damage": engine.get("hydraDamage"), "commands": engine.get("commands"),
+        # A run ended once its regroup was certain has no whole-battle damage.
+        "damage": None if result.get("status") == "decided" else engine.get("hydraDamage"),
+        # Such a run's damage up to the turn it stopped (shown as such, never as the battle's).
+        "damageSoFar": engine.get("hydraDamage") if result.get("status") == "decided" else None,
+        "commands": engine.get("commands"),
         "stuck": result.get("stuck"),
         "reservationReleases": sum(1 for decision in decisions if decision.get("reservationReleased")),
         "targetMisses": target_misses(decisions),
@@ -374,7 +389,7 @@ def _median(values: list[float]) -> float | None:
 
 def aggregate(summaries: list[dict[str, Any]], strategy: dict[str, Any]) -> dict[str, Any]:
     """Across runs: damage, devour marks, deaths, head kills, rules, stuck runs, regroups."""
-    finished = [item for item in summaries if item.get("status") in ("complete", "partial", "stuck")]
+    finished = [item for item in summaries if item.get("status") in ("complete", "partial", "stuck", "decided")]
     battle_ends = [item for item in finished if item.get("status") == "complete"]
     objectives = strategy.get("objectives") if isinstance(strategy.get("objectives"), dict) else {}
     minimum = objectives.get("minimumDamage") if isinstance(objectives.get("minimumDamage"), (int, float)) else 0

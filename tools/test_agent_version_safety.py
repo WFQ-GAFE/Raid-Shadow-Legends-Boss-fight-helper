@@ -19,7 +19,7 @@ def test_agent_source_and_controller_share_the_input_capture_build_id() -> None:
     source = (PROJECT_ROOT / "src" / "agent" / "agent.cpp").read_text(encoding="utf-8")
     match = re.search(r"kAgentBuildId\s*=\s*(\d+)ULL", source)
     assert match is not None
-    assert int(match.group(1)) == AGENT_BUILD_ID == 2026111101
+    assert int(match.group(1)) == AGENT_BUILD_ID == 2026122301
 
 
 def test_retired_hydra_research_capture_is_gone_and_blocked_at_package_time() -> None:
@@ -52,7 +52,7 @@ def test_stale_team_capture_build_requires_restart_even_with_current_layout() ->
     assert reload_block_reason(previous) == "incompatible_agent_restart_required"
 
 
-def test_current_compatible_build_can_use_existing_reload_path() -> None:
+def test_current_compatible_build_can_be_reused() -> None:
     current = {"buildId": AGENT_BUILD_ID, "compatible": True}
     assert reload_block_reason(current) is None
 
@@ -64,6 +64,53 @@ def test_incompatible_agent_abi_requires_restart_even_with_same_build_id() -> No
 
 def test_unreadable_loaded_agent_is_never_hot_reloaded() -> None:
     assert reload_block_reason(None) == "agent_status_unavailable_restart_required"
+
+
+def test_unload_export_never_overrides_a_build_mismatch():
+    assert reload_block_reason({"buildId": 2026120803, "compatible": False}, unloadable=True)
+    assert reload_block_reason(None, unloadable=True)
+
+
+def test_startup_never_reloads_an_initializing_or_old_agent():
+    import json
+    import chimera_runtime as runtime
+    for build in (2026122102, AGENT_BUILD_ID):
+        check = {"agentLoaded": True, "agentReady": False, "agentUnloadable": True,
+                 "agentCompatible": build == AGENT_BUILD_ID,
+                 "agentStatus": {"buildId": build, "compatible": build == AGENT_BUILD_ID}}
+        with patch.object(runtime, "latest_account_state", return_value=None), patch.object(
+                runtime.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(check))) as proc:
+            try:
+                runtime.identify_account(123)
+            except RuntimeError as error:
+                assert ("initializing" if build == AGENT_BUILD_ID else "staleAgent") in str(error)
+            else:
+                raise AssertionError("unready module accepted")
+            assert proc.call_count == 1 and proc.call_args.args[0][-1] == "--check-only"
+
+
+def test_incomplete_startup_does_not_wait_for_full_pipe_timeout():
+    import queue
+    import inject_probe as probe
+    from unittest.mock import MagicMock
+    results = MagicMock()
+    results.get.side_effect = queue.Empty
+    status = {"readyState": 2, "hooksReady": False, "compatible": True, "ready": False}
+    with patch.object(probe, "read_agent_status", return_value=status), patch.object(probe, "AgentIpc") as ipc, \
+            patch.object(probe.time, "monotonic", side_effect=[0, 1, 3.9, 4]):
+        ipc.return_value.__enter__.return_value.diagnostic.side_effect = [
+            "hook_enable_failed status=1", "account_state_published user_id_available=1", "account_state_published"]
+        ok, report = probe.wait_startup_report(71, results)
+    assert ok and report["startupReportMissing"] and report["startupErrors"] == ["hook_enable_failed"]
+    assert results.get.call_count == 3
+
+
+def test_every_detour_counts_itself_for_the_safe_unload() -> None:
+    source = (PROJECT_ROOT / "src" / "agent" / "agent.cpp").read_text(encoding="utf-8")
+    detours = re.findall(r"__fastcall (hook_\w+)\([^;{]*\)\s*\{\s*HookCallScope hook_call_scope;", source)
+    defined = re.findall(r"__fastcall (hook_\w+)\([^;{]*\)\s*\{", source)
+    assert defined and sorted(detours) == sorted(defined)
+    assert 'extern "C" __declspec(dllexport) DWORD WINAPI RaidChimeraAgentUnload(LPVOID)' in source
 
 
 def test_controller_refuses_to_reload_previous_crash_build() -> None:
@@ -78,6 +125,7 @@ def test_controller_refuses_to_reload_previous_crash_build() -> None:
             "agentLoaded": True,
             "agentCompatible": False,
             "agentReady": False,
+            "agentUnloadable": True,
             "agentStatus": {"buildId": 2026092301, "compatible": False},
         }
 
@@ -91,7 +139,7 @@ def test_controller_refuses_to_reload_previous_crash_build() -> None:
     launch.assert_not_called()
     assert calls == [[str(os.getpid()), "--check-only"]]
     assert render(manager.snapshot()["status"], "zh-CN") == "启动失败"
-    assert "阻止在线卸载或重载" in render(manager.snapshot()["error"], "zh-CN")
+    assert "不能在线替换" in render(manager.snapshot()["error"], "zh-CN")
 
 
 def test_an_older_agent_layout_is_reported_not_mapped() -> None:

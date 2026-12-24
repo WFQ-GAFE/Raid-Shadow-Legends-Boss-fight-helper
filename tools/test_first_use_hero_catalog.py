@@ -1,6 +1,8 @@
 """Fresh-install display recovery using synthetic data and no game requests."""
 from __future__ import annotations
 
+from controller_manager import ControllerHub
+
 import copy
 from contextlib import contextmanager
 import json
@@ -82,8 +84,8 @@ def test_normal_state_poll_consumes_recovered_data_on_a_non_boss_screen() -> Non
     with isolated_service() as (service, path, saved, logs):
         data = hero_data()
         service.hero_data.snapshot = lambda pid, **kwargs: {"status": "ready", "data": data}
-        service.live_state = lambda pid, mode: {"modeReady": False, "statusLabel": "Main screen"}
-        service.controller = SimpleNamespace(snapshot=lambda mode, after=None: {"running": False})
+        service.live_state = lambda pid, mode: {"modeReady": False, "areaLabel": "Main screen"}
+        service.controller = ControllerHub()
         service.store_path = lambda: path.parent / "strategies.json"
         service.strategy_store = web.default_store
         service.prepared_team_preview = lambda pid: None

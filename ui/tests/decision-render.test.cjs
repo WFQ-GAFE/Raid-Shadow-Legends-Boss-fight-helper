@@ -36,7 +36,8 @@ test('diagnostics tolerate absent/malformed rows and still render valid conditio
   const html = renderToString(React.createElement(DecisionRows, { rows: [legacyReservation,
     { index: 2, name: 'ready-rule', outcome: 'selected', conditions: [null, { key: 'form', passed: true }] }] }));
   assert.match(html, /已选中/);
-  assert.match(html, /✓ form/);
+  assert.match(html.replaceAll('<!-- -->', ''), /✓ 奇美拉形态/);
+  assert.match(html, /title="form"/);
 });
 
 test('the root error fallback remains visible and offers recovery and pause controls', () => {

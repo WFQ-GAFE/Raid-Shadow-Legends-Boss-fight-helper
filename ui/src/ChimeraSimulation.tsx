@@ -1,3 +1,4 @@
+import { EffectGlyph } from './EffectSearch'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { translate, useI18n, type MessageKey } from './i18n'
 import * as Dialog from '@radix-ui/react-dialog'
@@ -141,8 +142,10 @@ type RunSummary = {
   status: string
   reason?: string | null
   bossTurns?: number
-  damage?: number
-  bossDamageTaken?: number
+  damage?: number | null
+  bossDamageTaken?: number | null
+  // A live opening simulation ended once the regroup was certain: its damage up to that Boss turn.
+  damageSoFar?: number | null
   commands?: number
   stuck?: StuckDetail | null
   reservationReleases?: number
@@ -220,7 +223,7 @@ function EffectNames({ ids }: { ids: number[] }) {
   return <span className="trial-check-effects">{[...groups.entries()].map(([name, id]) => {
     const option = effects.get(String(id))
     return <span key={id}>{option && option.iconReady !== false
-      ? <img src={`/api/asset/effect/${encodeURIComponent(option.icon)}`} alt="" loading="lazy" /> : null}{name}</span>
+      ? <EffectGlyph icon={option.icon} ready /> : null}{name}</span>
   })}</span>
 }
 
@@ -284,7 +287,8 @@ function useFindings(aggregate: Aggregate, runs?: RunSummary[]): Finding[] {
   const lines: Finding[] = []
   const finished = aggregate.finishedRuns
   if (!finished) return [{ tone: 'warn', text: t('sim.noCalculations') }]
-  if (!simulationSamples(aggregate, runs).hasValid) lines.push({ tone: 'warn', text: t('sim.noValidSamples') })
+  const samples = simulationSamples(aggregate, runs)
+  if (!samples.hasValid && !samples.decided) lines.push({ tone: 'warn', text: t('sim.noValidSamples') })
   if (!aggregate.mandatoryTrialIds.length) lines.push({ tone: 'warn', text: t(aggregate.minimumDamage > 0 ? 'sim.noTrialGoals' : 'sim.noGoals') })
   const stuckGroups = new Map<string, StuckRun[]>()
   for (const run of aggregate.stuckRuns ?? []) {
@@ -693,7 +697,9 @@ function OverviewTab({ summary, onRun, onJump }: { summary: SimulationSummary; o
             <td>{run.seed}</td>
             <td>{run.stuck
               ? <em className="tag bad">{t('chimeraSim.stoppedBossTurn', { bossTurns: run.stuck.bossTurns ?? '?' })}</em>
-              : run.status === 'complete' ? t('chimeraSim.finished') : run.status === 'partial' ? t('sim.partialCalculation') : toolText(lang, run.reason ?? run.status)}</td>
+              : run.status === 'complete' ? t('chimeraSim.finished')
+              : run.status === 'decided' ? t('chimeraSim.decidedBossTurn', { bossTurns: run.bossTurns ?? '?' })
+              : run.status === 'partial' ? t('sim.partialCalculation') : toolText(lang, run.reason ?? run.status)}</td>
             <td>{run.mandatory.map((item) => <HoverCard key={item.trialId} content={<>
               <TrialCard id={item.trialId} />
               <p className="hover-note">{item.completed ? t('chimeraSim.completedOnBossTurn', { completedBossTurn: item.completedBossTurn })
@@ -701,7 +707,9 @@ function OverviewTab({ summary, onRun, onJump }: { summary: SimulationSummary; o
             </>}><span className={`dot ${item.completed ? 'good' : 'bad'}`} /></HoverCard>)}</td>
             <td>{Object.keys(run.completedTrials).length ? <HoverCard content={<div className="hover-trial-list">{Object.keys(run.completedTrials).map((id) => <span key={id}>{trialShortLabel(lang, undefined, Number(id))}</span>)}</div>}>
               <span className="count-chip">{Object.keys(run.completedTrials).length}</span></HoverCard> : 0}</td>
-            <td>{damageText(run.damage || run.bossDamageTaken)}</td>
+            <td>{run.status === 'decided'
+              ? typeof run.damageSoFar === 'number' ? t('sim.damageSoFar', { damage: damageText(run.damageSoFar) }) : damageText(null)
+              : damageText(run.damage || run.bossDamageTaken)}</td>
             <td>{run.deaths.length ? <span className="inline-heroes">{deathCounts(run.deaths).map(([typeId, count]) => <span key={typeId}><HeroIcon typeId={typeId} size="xs" />{count > 1 ? `×${count}` : ''}</span>)}</span> : '—'}</td>
             <td>{run.bossTurns ?? '—'}</td>
             <td><button className="link-button" onClick={() => onRun(run.index)}>{t('sim.actionLog')}</button></td>
@@ -811,20 +819,26 @@ function LogTab({ summary, runIndex, setRunIndex, request, onJump }: { summary: 
   const runs = (summary.runs ?? []).map((run) => run.index).sort((a, b) => a - b)
   // Each run's damage and mandatory trials, in the run list and beside it for the run shown.
   const minimumDamage = summary.aggregate?.minimumDamage ?? 0
-  const runDamage = (item: RunSummary) => item.damage || item.bossDamageTaken || 0
+  // A run that ended once its regroup was certain has no whole-battle damage.
+  const runDamage = (item: RunSummary) => item.status === 'decided' ? null : item.damage || item.bossDamageTaken || 0
   const mandatoryDone = (item: RunSummary) => item.mandatory.filter((trial) => trial.completed).length
   const runEnd = (item: RunSummary) => item.stuck ? t('chimeraSim.stoppedBossTurn', { bossTurns: item.stuck.bossTurns ?? '?' })
-    : item.status === 'complete' ? t('chimeraSim.finished') : item.status === 'partial' ? t('sim.partialCalculation') : toolText(lang, item.reason ?? item.status)
+    : item.status === 'complete' ? t('chimeraSim.finished')
+    : item.status === 'decided' ? t('chimeraSim.decidedBossTurn', { bossTurns: item.bossTurns ?? '?' })
+    : item.status === 'partial' ? t('sim.partialCalculation') : toolText(lang, item.reason ?? item.status)
   const runOption = (index: number) => {
     const item = summary.runs?.find((entry) => entry.index === index)
-    return item ? [damageText(runDamage(item)),
+    return item ? [item.status !== 'decided' ? damageText(runDamage(item))
+      : typeof item.damageSoFar === 'number' ? t('sim.damageSoFar', { damage: damageText(item.damageSoFar) }) : '',
       item.mandatory.length ? t('sim.runMandatory', { done: mandatoryDone(item), total: item.mandatory.length }) : '',
-      item.stuck ? runEnd(item) : ''].filter(Boolean).join(' · ') : ''
+      item.stuck || item.status === 'decided' ? runEnd(item) : ''].filter(Boolean).join(' · ') : ''
   }
   const runFacts = run && <>
-    <span><small>{t('chimeraSim.damage')}</small>
-      <strong className={minimumDamage > 0 ? runDamage(run) >= minimumDamage ? 'good' : 'bad' : ''}>{damageText(runDamage(run))}</strong>
-      {minimumDamage > 0 && <small>{t('sim.damageGoal', { goal: damageText(minimumDamage) })}</small>}</span>
+    {run.status === 'decided' && typeof run.damageSoFar === 'number'
+      ? <span><small>{t('chimeraSim.damageSoFarBossTurn', { bossTurns: run.bossTurns ?? '?' })}</small><strong>{damageText(run.damageSoFar)}</strong></span>
+      : <span><small>{t('chimeraSim.damage')}</small>
+        <strong className={minimumDamage > 0 && runDamage(run) !== null ? (runDamage(run) ?? 0) >= minimumDamage ? 'good' : 'bad' : ''}>{damageText(runDamage(run))}</strong>
+        {minimumDamage > 0 && <small>{t('sim.damageGoal', { goal: damageText(minimumDamage) })}</small>}</span>}
     {run.mandatory.length > 0 && <span><small>{t('chimeraSim.mandatoryTrials')}</small>
       <strong className={mandatoryDone(run) === run.mandatory.length ? 'good' : 'bad'}>{mandatoryDone(run)}/{run.mandatory.length}</strong></span>}
     <span><small>{t('chimeraSim.result')}</small><strong className={run.stuck ? 'bad' : ''}>{runEnd(run)}</strong></span>

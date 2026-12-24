@@ -8,6 +8,7 @@ import { CollapsiblePanel } from './CollapsiblePanel'
 import { TeamPreviewDialog, TeamPreviewSummary, type TeamPreviewSummaryState, type TeamSnapshot } from './TeamPreview'
 import { TeamPicker, type ChosenTeam, type RosterHero } from './TeamPicker'
 import { TrialHeroesDialog } from './TrialHeroes'
+import { DailyQuests, type DailyBoard, type DailyRules, type DailyRun, type TowerBoss } from './DailyQuests'
 import { UpdateDialog, UpdateVersion, type UpdateAction, type UpdateDetails, type UpdateSummary } from './AppUpdate'
 import type { TrialRecipe } from './trialHeroMatch'
 import { championId, loadHeroData, withoutStrength, type HeroData } from './heroData'
@@ -28,16 +29,17 @@ import {
   ArrowUp,
   BookOpenCheck,
   Bot,
+  CalendarCheck,
   Check,
   ChevronDown,
   CirclePause,
   CirclePlay,
   Copy,
+  Crown,
   Crosshair,
   Database,
   Download,
   Edit3,
-  Gem,
   Layers3,
   ListOrdered,
   Maximize2,
@@ -59,6 +61,10 @@ import {
 import { activeLanguage, backendText, dataName, gameText, getInitialLocale, hasMessage, I18nProvider, isLocale, saveLocale, setActiveLocale, tr, type MessageKey, type UiLanguage } from './i18n'
 import { installDocumentLocalization } from './i18n/dom'
 import { LanguagePicker } from './LanguagePicker'
+import { Launcher } from './Launcher'
+import { LiveBadge, networkPickerText, type NetworkState } from './LiveBadge'
+import { Reward } from './Reward'
+import { Tournaments } from './Tournaments'
 import { AdviceNote, damageText, HeroIcon, SimProvider, simulationSaveText, stuckReasonText, trialShortLabel, type FailureAdvice, type SimulationPackageStatus } from './SimulationShared'
 import { HoverCard } from './HoverCard'
 
@@ -244,7 +250,6 @@ type Strategy = {
     devourOrderForecast?: boolean
     battleForecast?: boolean
     minimumDamage?: number
-    maxRegroupRetries?: number
     [key: string]: unknown
   }
   safety?: JsonObject
@@ -300,7 +305,7 @@ type StrategyExportDocument = {
 type LiveState = {
   bossMode?: BossMode
   screen?: string
-  statusLabel?: string
+  areaLabel?: string
   form?: string
   activeHeroName?: string
   activeHeroTypeId?: number
@@ -334,11 +339,13 @@ type HydraForecastTelemetry = {
   conclusion?: string | null
   finishedAt?: string | null
   checkedWindows?: number
-  horizon?: 'battle_finished' | 'turn_limit'
+  horizon?: 'battle_finished' | 'turn_limit' | 'decided'
   turn?: number
   elapsedSeconds?: number
   battleSetupId?: string
   predictedDamage?: number | null
+  // Ended once the regroup was certain: the damage up to that turn (never the battle's total).
+  damageSoFar?: number | null
   minimumDamage?: number | null
   marks?: { markIndex: number; heroTypeId: number; applyTurn: number }[]
   advice?: FailureAdvice | null
@@ -372,6 +379,7 @@ function HydraForecastEntry({ title, forecast, observed, heroes, language, onOpe
       <AdviceNote language={language} advice={forecast.advice} />
       {forecast.stuck && <p className="bad stuck-inline" data-i18n-skip><HeroIcon typeId={forecast.stuck.activeHeroTypeId} size="xs" />{tr('hydraSim.forecastStoppedOnTurn', { turn: forecast.stuck.turn ?? '?', reason: stuckReasonText(language, forecast.stuck.reason) })}</p>}
       {typeof forecast.predictedDamage === 'number' && <p><span>{tr('app.predictedTotalDamage')}</span>{tr('app.colon')}<span data-i18n-skip>{damageText(forecast.predictedDamage)}{typeof forecast.minimumDamage === 'number' ? ` / ${damageText(forecast.minimumDamage)}` : ''}</span></p>}
+      {typeof forecast.damageSoFar === 'number' && <p><span>{tr('app.damageSoFarTurn', { turn: forecast.turn ?? '?' })}</span>{tr('app.colon')}<span data-i18n-skip>{damageText(forecast.damageSoFar)}</span></p>}
       {predicted && <p><span>{tr('app.predictedMarksTurn')}</span>{tr('app.colon')}<span data-i18n-skip>{predicted}</span></p>}
       {actual && <p><span>{tr('app.observedSoFar')}</span>{tr('app.colon')}<span data-i18n-skip>{actual}</span></p>}
       {forecast.recordId && <button className="button ghost" onClick={() => onOpenReport(forecast.recordId!)}><ListOrdered size={15} />{tr('chimeraSim.openThisBattleSSimulation')}</button>}
@@ -411,7 +419,7 @@ type ControllerState = {
     decision?: DecisionTrace
     command?: { status?: string; reason?: string }
     retriesUsed?: number
-    devour?: { armed: boolean; sequence: { name: string; heroTypeId: number }[]; retriesUsed: number; retriesMaximum?: number; retriesRemaining?: number | null; trigger?: { conditionIndex: number; markIndex: number; hero: string } }
+    devour?: { armed: boolean; sequence: { name: string; heroTypeId: number }[]; retriesUsed: number; trigger?: { conditionIndex: number; markIndex: number; hero: string } }
     devourForecast?: HydraForecastTelemetry
     battleForecast?: BattleForecastTelemetry
   }
@@ -444,6 +452,8 @@ type Bootstrap = {
   selectedPid?: number
   state?: LiveState
   controller: ControllerState
+  activities?: Record<string, string>
+  network?: Record<string, NetworkState>
   update?: UpdateSummary
   cacheStatus?: string
 }
@@ -471,6 +481,11 @@ const backendRuleName = (number: number) => `规则 ${number}`
 
 // Boss modes by id; the backend's labels are Chinese data.
 const modeName = (id: string) => hasMessage(`mode.${id}`) ? tr(`mode.${id}` as MessageKey) : id
+// What a game client does now, after its name in the account picker: a takeover or the daily run.
+const activityText = (activity?: string) => !activity ? ''
+  : activity === 'normal' ? ' · ' + tr('score.normal')
+  : activity === 'score' ? ' · ' + tr('score.name')
+  : ` · ${activity === 'daily' ? tr('app.activity.daily') : tr('app.activity.takeover', { boss: modeName(activity) })}`
 
 // What the user was doing when unsaved changes interrupted it (app.unsaved.saveBefore).
 type UnsavedAction = 'rename' | 'switch' | 'export' | 'start' | 'update'
@@ -1096,6 +1111,34 @@ function SkillIcon({ hero, skill, slot }: { hero?: Hero; skill?: Skill; slot?: n
   )
 }
 
+function SkillOrder({ action, hero, label }: { action: JsonObject; hero?: Hero; label: string }) {
+  const policies = action.formPolicies && typeof action.formPolicies === 'object'
+    ? Object.entries(action.formPolicies).filter(([, policy]) => policy && typeof policy === 'object') : []
+  const describe = (row: JsonObject) => {
+    const skill = hero?.skills.find(s => row.skillTypeId ? s.typeId === row.skillTypeId :
+      s.slot === row.skillSlot && (s.formIndex ?? 0) === (row.formIndex ?? 0))
+    const slot = row.skillSlot ?? skill?.slot
+    return { skill, caption: slot ? 'A' + slot : '↔', name: skill?.name || (slot ? 'A' + slot : tr('app.switchMythicalForm')) }
+  }
+  const lines = (policies.length ? policies : [['', action]]).map(([form, raw]) => {
+    const policy = raw as JsonObject
+    const order = (Array.isArray(policy.prioritySkills) ? policy.prioritySkills : []).filter(x => x && typeof x === 'object').map(describe)
+    const opener = policy.firstTurnSkill ? describe(policy.firstTurnSkill as JsonObject) : null
+    return { form: String(form), order, opener }
+  })
+  const first = lines[0]
+  const different = lines.some(line => line.order.length !== first.order.length || line.order.some((entry, i) => entry.caption !== first.order[i].caption || entry.skill !== first.order[i].skill))
+  const text = lines.map(({ form, order, opener }) => [
+    form && formLabel(form), opener && tr('ui.opener') + ' ' + opener.name, order.map(s => s.name).join(' → '),
+  ].filter(Boolean).join(' · ')).join('\n')
+  return <HoverCard className="rule-action order-preview" inline={false} content={<><strong>{label}</strong><p className="order-lines">{text}</p></>}>
+    <small>{tr('ui.order')}{lines.some(line => line.opener) && ' ✦'}</small>
+    {different || !first.order.length ? <strong>{different ? tr('app.setPerChimeraForm') : label}</strong> :
+      <div className="order-icons" aria-label={text}>{first.order.map(({ skill, caption }, i) =>
+        <span key={i}>{i > 0 && <i>›</i>}{skill && <SkillIcon hero={hero} skill={skill} />}<b>{caption}</b></span>)}</div>}
+  </HoverCard>
+}
+
 // Skill details for a hover card. The card is outside the translated page, so
 // tool text picks its language here; skill names and descriptions are game text
 // and stay in the client's language.
@@ -1185,32 +1228,15 @@ function EffectPicker({
   )
 }
 
-function RewardIcon({ entry }: { entry: RewardEntry }) {
-  const identity = rewardIdentity(entry)
-  const [failed, setFailed] = useState(false)
-  useEffect(() => setFailed(false), [identity])
-  return (
-    <span className={`reward-icon ${rewardRarity(entry)}`} aria-hidden="true">
-      {!failed
-        ? <img src={`/api/asset/reward/${encodeURIComponent(identity)}`} alt="" onError={() => setFailed(true)} />
-        : <Gem size={20} />}
-    </span>
-  )
-}
-
 function TrialRewards({ reward, compact = false }: { reward?: TrialReward; compact?: boolean }) {
   const entries = reward?.entries?.filter((entry) => entry && typeof entry === 'object') ?? []
   if (!entries.length) return <span className="reward-empty">{tr('app.currentRewardsNotReadYet')}</span>
   return (
     <span className={`reward-list ${compact ? 'compact' : ''}`}>
       {entries.map((entry, index) => (
-        <span className="reward-item" key={`${rewardIdentity(entry)}-${index}`} title={`${rewardLabel(entry)} ${rewardCount(entry)}`}>
-          <RewardIcon entry={entry} />
-          <span className="reward-copy">
-            <strong>{rewardLabel(entry)}</strong>
-            <small>{rewardCount(entry)}{typeof entry.probability === 'number' && entry.probability < 100 ? ` · ${entry.probability}%` : ''}</small>
-          </span>
-        </span>
+        <Reward key={`${rewardIdentity(entry)}-${index}`} src={`/api/asset/reward/${encodeURIComponent(rewardIdentity(entry))}`}
+          rarity={rewardRarity(entry)} name={rewardLabel(entry)}
+          count={rewardCount(entry) + (typeof entry.probability === 'number' && entry.probability < 100 ? ` · ${entry.probability}%` : '')} />
       ))}
     </span>
   )
@@ -2402,8 +2428,10 @@ function RuleEditor({
             {/* Chimera casts: wait for the hero's last action before the Boss (tools: wait_for_last_turn). */}
             {bossMode === 'chimera' && ruleKind === 'strict' && actionType === 'cast' && <button type="button" className={`devour-forecast-toggle last-turn-toggle span-2 ${lastTurn ? 'selected' : ''}`} aria-pressed={lastTurn} onClick={() => setLastTurn((value) => !value)}>
               <span className="check-box">{lastTurn && <Check size={14} />}</span>
-              <span><strong>{tr('app.lastTurnBeforeBoss')}</strong><small>{tr('app.lastTurnBeforeBossHint')}</small></span>
+              <span><strong>{tr('app.lastTurnBeforeBoss')}</strong><small>{tr('ui.lastAction')}</small></span>
             </button>}
+            {bossMode === 'chimera' && ruleKind === 'strict' && actionType === 'cast' &&
+              <details className="last-action-help span-2"><summary>{tr('ui.more')} · {tr('app.lastTurnBeforeBoss')}</summary>{tr('app.lastTurnBeforeBossHint')}</details>}
             <fieldset className="effect-condition-builder condition-tree-builder span-2">
               <legend>{tr('app.conditionLogic')}</legend>
               <div className="effect-condition-heading">
@@ -2437,6 +2465,16 @@ function App() {
   const [language, setLanguage] = useState<UiLanguage>(getInitialLocale)
   setActiveLocale(language)
   const [bossMode, setBossMode] = useState<BossMode>('chimera')
+  // The daily board replaces the boss workspace while it is shown.
+  const [dailyView, setDailyView] = useState(false)
+  const fetchDailyBoard = useCallback((pid: number) => api<DailyBoard>(`/api/daily-quests?pid=${pid}`), [])
+  const runDaily = useCallback((pid: number, restart = false) => api<DailyRun>('/api/daily-quests/run', { method: 'POST', body: JSON.stringify({ pid, restart }) }), [])
+  const fetchDailyRun = useCallback((pid: number) => api<DailyRun>(`/api/daily-quests/run?pid=${pid}`), [])
+  const stopDaily = useCallback((pid: number) => api<DailyRun>('/api/daily-quests/stop', { method: 'POST', body: JSON.stringify({ pid }) }), [])
+  const returnDaily = useCallback((pid: number, user: number) => api<DailyRun>('/api/daily-quests/return', { method: 'POST', body: JSON.stringify({ pid, user }) }), [])
+  // Every account keeps its own daily rules: read and saved for the selected game client.
+  const fetchDailyRules = useCallback((pid: number) => api<{ rules: DailyRules; towerBosses?: TowerBoss[] }>(`/api/daily-rules?pid=${pid}`), [])
+  const saveDailyRules = useCallback((pid: number, rules: DailyRules) => api<{ rules: DailyRules }>('/api/daily-rules', { method: 'POST', body: JSON.stringify({ pid, rules }) }), [])
   const [data, setData] = useState<Bootstrap | null>(null)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
@@ -2487,6 +2525,9 @@ function App() {
   const [unsavedPrompt, setUnsavedPrompt] = useState<{ action: UnsavedAction; resolve: (choice: 'save' | 'discard' | 'cancel') => void } | null>(null)
   const [live, setLive] = useState<LiveState>({})
   const [controller, setControllerState] = useState<ControllerState>({ running: false, status: tr('app.stopped'), logs: [] })
+  // Every account takes over on its own: what each game client does now (pid -> chimera | hydra | daily).
+  const [activities, setActivities] = useState<Record<string, string>>({})
+  const [network, setNetwork] = useState<Record<string, NetworkState>>({})
   const setController = useCallback((update: SetStateAction<ControllerState>) => {
     const next = typeof update === 'function' ? update(controllerRef.current) : update
     controllerRef.current = next
@@ -2600,7 +2641,7 @@ function App() {
     const ticket = loadScope.current.begin(30000)
     setLoading(true)
     setLoadingContext(true)
-    setLive({ statusLabel: tr('app.refreshingState'), modeReady: false })
+    setLive({ modeReady: false })
     setError('')
     try {
       const mode = requestedMode ?? 'chimera'
@@ -2618,6 +2659,8 @@ function App() {
       setActiveStrategyId(next.activeStrategyId ?? 'default')
       setStrategyProfiles(next.strategyProfiles ?? [])
       setController(next.controller)
+      setActivities(next.activities ?? {})
+      setNetwork(next.network ?? {})
       setLive(next.state ?? {})
       if (next.update) setUpdate(next.update)
       setSelectedPid(next.selectedPid ?? next.processes[0]?.pid)
@@ -2626,7 +2669,8 @@ function App() {
       if (inferredDifficulty) setTrialSearchDifficulty(inferredDifficulty)
     } catch (reason) {
       if (ticket.current()) {
-        setError(reason instanceof Error ? reason.message : String(reason))
+        const message = ticket.signal.aborted ? tr('app.refreshTimeout') : reason instanceof Error ? reason.message : String(reason)
+        setError(message)
         setConnectionError(tr('app.stateRefreshFailedPleaseRetry'))
       }
     } finally {
@@ -2652,7 +2696,7 @@ function App() {
     return () => { cancelled = true }
   }, [teamPreviewRevision, selectedPid])
 
-  type StateResponse = { _fence?: number; strategyAccount?: StrategyAccount; state: LiveState; controller: ControllerState; hydraForecasts?: HydraForecastSummary[]; chimeraSimulation?: SimulationOverview; hydraSimulation?: HydraSimulationOverview; teamPreview?: TeamPreviewSummaryState | null; storageHealth?: StorageHealth; catalogRevision?: string; strategyProfiles?: StrategyProfile[]; heroes?: Hero[]; hydraHeads?: HydraHead[]; effects?: EffectOption[]; difficulties?: Difficulty[]; trialRecipes?: TrialRecipe[]; update?: UpdateSummary }
+  type StateResponse = { processes?: RaidProcess[]; _fence?: number; strategyAccount?: StrategyAccount; state: LiveState; controller: ControllerState; activities?: Record<string, string>; network?: Record<string, NetworkState>; hydraForecasts?: HydraForecastSummary[]; chimeraSimulation?: SimulationOverview; hydraSimulation?: HydraSimulationOverview; teamPreview?: TeamPreviewSummaryState | null; storageHealth?: StorageHealth; catalogRevision?: string; strategyProfiles?: StrategyProfile[]; heroes?: Hero[]; hydraHeads?: HydraHead[]; effects?: EffectOption[]; difficulties?: Difficulty[]; trialRecipes?: TrialRecipe[]; update?: UpdateSummary }
   const pollRequest = useCallback((signal: AbortSignal) => {
     const params = new URLSearchParams({ mode: bossMode, catalogRevision: catalogRevisionRef.current })
     if (selectedPid) params.set('pid', String(selectedPid))
@@ -2664,6 +2708,8 @@ function App() {
     if (next._fence !== pollFenceRef.current) return
     setLive(next.state)
     setController(current => mergeLogDelta(current, next.controller))
+    if (next.activities) setActivities(next.activities)
+    if (next.network) setNetwork(next.network)
     if (next.hydraForecasts) setHydraForecasts(next.hydraForecasts)
     if (next.chimeraSimulation) setChimeraSimulation(next.chimeraSimulation)
     if (next.hydraSimulation) setHydraSimulation(next.hydraSimulation)
@@ -2678,6 +2724,7 @@ function App() {
     catalogRevisionRef.current = next.catalogRevision ?? catalogRevisionRef.current
     setData(current => current ? {
       ...current,
+      processes: next.processes ?? current.processes,
       storageHealth: next.storageHealth ?? current.storageHealth,
       catalogRevision: next.catalogRevision ?? current.catalogRevision,
       heroes: next.heroes ?? current.heroes,
@@ -2689,7 +2736,8 @@ function App() {
     setConnectionError(next.state.error ?? '')
   }, [setController])
   const pollFailed = useCallback((reason: unknown) => {
-    setConnectionError(reason instanceof Error ? reason.message : String(reason))
+    setConnectionError(reason instanceof Error && reason.name === 'AbortError'
+      ? tr('app.refreshTimeout') : reason instanceof Error ? reason.message : String(reason))
     setLive(current => ({ ...current, modeReady: false, agentReady: false }))
   }, [])
   useSerialPoll(Boolean(data) && !loading, `${bossMode}:${selectedPid}:${activeStrategyId}:${simulationContextRevision}`, pollScope.current, pollRequest, receivePoll, pollFailed)
@@ -2762,14 +2810,15 @@ function App() {
   const savedStrategyTeam = (selectedStrategyProfile?.teamHeroIds ?? configuredTeam ?? [])
     .filter((typeId) => Number.isInteger(typeId) && typeId > 0)
   const draftDirty = drafts.dirty(editorRef.current.key)
+  const hydraSetupHint = bossMode === 'hydra' && !live.modeReady ? tr('rules.hydraNotReady' as MessageKey) : ''
   const startDisabledReason = controller.running ? tr('rules.alreadyRunning' as MessageKey)
     : saving ? tr('rules.waitForSave' as MessageKey)
     : profileBusy ? tr('rules.waitForStrategyAction' as MessageKey)
     : loadingContext || loading ? tr('rules.waitForContext' as MessageKey)
     : data?.storageHealth?.ok === false ? tr('rules.recoverBeforeStart' as MessageKey)
     : connectionError ? tr('rules.reconnectBeforeStart' as MessageKey, { reason: backendText(connectionError) })
-    : !selectedProcess?.accountName ? tr('app.selectADetectedGameAccount')
-    : bossMode === 'hydra' && !live.modeReady ? tr('rules.hydraNotReady' as MessageKey) : ''
+    : selectedProcess?.error ? backendText(selectedProcess.error)
+    : !selectedProcess?.accountName ? tr('app.selectADetectedGameAccount') : ''
   // The team being edited is not the saved one yet.
   const teamUnsaved = draftDirty && (configuredTeam ?? []).join(',') !== (selectedStrategyProfile?.teamHeroIds ?? configuredTeam ?? []).join(',')
 
@@ -3141,10 +3190,28 @@ function App() {
   async function clearLogs() {
     pollFenceRef.current++
     try {
-      const next = await api<{ controller: ControllerState }>('/api/logs/clear', { method: 'POST', body: JSON.stringify({ bossMode }) })
+      const next = await api<{ controller: ControllerState }>('/api/logs/clear', { method: 'POST', body: JSON.stringify({ pid: selectedPid, bossMode }) })
       pollFenceRef.current++
       setController(next.controller)
       setNotice(tr('app.runLogCleared', { bossMode: modeName(bossMode) }))
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    }
+  }
+
+  async function exportDiagnostics() {
+    try {
+      const result = await api<{ name: string; data: string }>('/api/diagnostics', { method: 'POST', body: '{}' })
+      const bytes = Uint8Array.from(atob(result.data), (character) => character.charCodeAt(0))
+      const url = URL.createObjectURL(new Blob([bytes], { type: 'application/zip' }))
+      const link = document.createElement('a')
+      link.href = url
+      link.download = result.name
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      URL.revokeObjectURL(url)
+      setNotice(tr('app.diagnosticsExported', { name: result.name }))
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason))
     }
@@ -3216,15 +3283,17 @@ function App() {
       <header className="topbar">
         <div className="brand" data-i18n-skip><span className="brand-mark"><img src="/app-icon.png" alt="" /></span><span><strong>{APP_NAME}</strong><UpdateVersion version={__APP_VERSION__} update={update} onOpen={(check) => { setUpdateCheckOnOpen(check); setUpdateOpen(true) }} /></span></div>
         <div className="account-picker">
-          <span className={`status-dot ${selectedProcess?.accountName ? 'online' : ''}`} />
-          <select value={selectedPid ?? ''} onChange={(event) => { const pid = Number(event.target.value); void load(pid, true, bossMode) }} disabled={controller.running || loadingContext || profileBusy || saving}>
-            {!data?.processes.length && <option value="">{tr('app.noRaidAccountFound')}</option>}
-            {data?.processes.map((process) => <option key={process.pid} value={process.pid}>{backendText(process.label)}</option>)}
+          <span className={`status-dot ${selectedProcess?.accountName && !selectedProcess.error ? 'online' : ''}`} />
+          <select value={selectedPid ?? ''} onChange={(event) => { const pid = Number(event.target.value); void load(pid, true, bossMode) }} disabled={loadingContext || profileBusy || saving}>
+            {!selectedProcess && <option value={selectedPid ?? ''}>{tr(data?.processes.length ? 'app.selectADetectedGameAccount' : 'app.noRaidAccountFound')}</option>}
+            {data?.processes.map((process) => <option key={process.pid} value={process.pid}>{backendText(process.label)}{activityText(activities[String(process.pid)])}{networkPickerText(network[String(process.pid)])}</option>)}
           </select>
-          <button className="icon-button" onClick={() => void refreshAccounts()} disabled={refreshing || controller.running} title={tr('app.refreshAccounts')}><RefreshCw size={18} className={refreshing ? 'spin' : ''} /></button>
+          <button className="icon-button" onClick={() => void refreshAccounts()} disabled={refreshing} title={tr('app.refreshAccounts')}><RefreshCw size={18} className={refreshing ? 'spin' : ''} /></button>
+          <Launcher request={api} refresh={refreshAccounts} clients={data?.processes ?? []} current={selectedPid}
+            disabled={refreshing || loadingContext || saving || profileBusy} />
         </div>
         <div className="topbar-actions">
-          <div className={`live-badge${connectionError ? ' offline' : ''}`} title={connectionError || undefined}><Activity size={16} /><span>{connectionError ? tr('app.disconnectedShowingTheLastReceived') : backendText(live.statusLabel || controller.status) || tr('app.waitingForStatus')}</span></div>
+          <LiveBadge error={connectionError} area={backendText(live.areaLabel || '')} network={selectedPid ? network[String(selectedPid)] : undefined} />
           <LanguagePicker locale={language} onChange={changeLanguage} />
         </div>
       </header>
@@ -3232,14 +3301,21 @@ function App() {
       <div className="mode-bar">
         <nav className="mode-switcher" aria-label={tr('app.bossMode')}>
           {(data?.modes ?? []).map((mode) => (
-            <button key={mode.id} type="button" className={bossMode === mode.id ? 'active' : ''} disabled={controller.running || loadingContext || profileBusy || saving} onClick={() => void switchBossMode(mode.id)}>
+            <button key={mode.id} type="button" className={!dailyView && bossMode === mode.id ? 'active' : ''} disabled={controller.running || loadingContext || profileBusy || saving} onClick={() => { setDailyView(false); void switchBossMode(mode.id) }}>
               <span className="mode-icon">{mode.id === 'chimera' ? <Swords size={21} /> : <Waves size={21} />}</span>
               <span><strong>{modeName(mode.id)}</strong></span>
-              {mode.id === 'hydra' && mode.status !== 'ready' && !(bossMode === 'hydra' && live.modeReady) && <em>{tr('app.needsLiveCalibration')}</em>}
             </button>
           ))}
+          <button type="button" className={dailyView ? 'active' : ''} disabled={controller.running || saving} onClick={() => setDailyView(true)}>
+            <span className="mode-icon"><CalendarCheck size={21} /></span>
+            <span><strong>{tr('daily.tab')}</strong></span>
+          </button>
+          <Tournaments normal key={`normal:${selectedPid}:${selectedProcess?.userId}`} pid={selectedPid} user={selectedProcess?.userId}
+            account={selectedProcess?.accountName} request={api} disabled={loadingContext} activity={selectedPid ? activities[String(selectedPid)] : undefined} />
+          <Tournaments key={`${selectedPid}:${selectedProcess?.userId}`} pid={selectedPid} user={selectedProcess?.userId}
+            account={selectedProcess?.accountName} request={api} disabled={loadingContext} activity={selectedPid ? activities[String(selectedPid)] : undefined} />
         </nav>
-        <div className={`strategy-picker${draftDirty ? ' dirty' : ''}`} ref={strategyMenuRef}>
+        {!dailyView && <div className={`strategy-picker${draftDirty ? ' dirty' : ''}`} ref={strategyMenuRef}>
           <Layers3 size={17} className="strategy-picker-icon" />
           <span className="strategy-picker-label">{tr('app.strategyGroups')}</span>
           <select data-i18n-skip aria-label={tr('app.switchStrategyGroup')} title={tr('app.currentStrategyGroup')} value={activeStrategyId} disabled={loadingContext || data?.storageHealth?.ok === false || controller.running || profileBusy || saving} onChange={(event) => void selectStrategyProfile(event.target.value)}>
@@ -3262,13 +3338,13 @@ function App() {
             ))}
           </div>}
           <input ref={strategyImportRef} className="sr-only" type="file" accept=".json,.raid-strategy.json,application/json" onChange={(event) => void importStrategyFile(event)} />
-        </div>
+        </div>}
       </div>
 
       {(error || notice) && <div className={`toast ${error ? 'error' : ''}`}><span>{backendText(error || notice)}</span><button onClick={() => { setError(''); setNotice('') }}><X size={16} /></button></div>}
-      {!error && selectedProcess?.error && <div className="toast error"><span>{tr('app.accountReadFailed', { error: backendText(selectedProcess.error) })}</span></div>}
+      {!error && selectedProcess?.error && <div className="toast error"><span>{backendText(selectedProcess.error)}</span></div>}
 
-      <main className="workspace">
+      {dailyView ? <DailyQuests key={`${selectedPid}:${selectedProcess?.userId}`} pid={selectedPid ?? null} user={selectedProcess?.userId} returnDaily={returnDaily} fetchBoard={fetchDailyBoard} runDaily={runDaily} fetchRun={fetchDailyRun} stopDaily={stopDaily} fetchRules={fetchDailyRules} saveRules={saveDailyRules} /> : <main className="workspace">
         <aside className="control-column">
           <CollapsiblePanel key={`${bossMode}:team`} id={`${bossMode}:team`} title={tr('app.strategySTeam')} hint={`${team.filter((id) => id > 0).length}/${teamSize}`}>
 <section className="card team-card">
@@ -3276,12 +3352,16 @@ function App() {
             <div className={`team-row team-${teamSize}`}>
               {Array.from({ length: teamSize }, (_, index) => {
                 const hero = heroByRuntimeId(heroes, team[index])
-                return <div className="team-member" key={index}><HeroAvatar hero={hero} size="lg" /><small>{hero?.name ?? tr('app.notReadYet')}</small></div>
+                return <div className="team-member" key={index} title={hero?.name ?? tr('app.notReadYet')}>
+                  <HeroAvatar hero={hero} typeId={team[index]} size="lg" />
+                  <span className="team-position">{index === 0 && <Crown size={11} />}{index + 1}</span>
+                  <small data-i18n-skip>{hero?.name ?? tr('app.notReadYet')}</small></div>
               })}
             </div>
             <div className="team-card-actions">
               <button type="button" className="button ghost" disabled={selectedPid === null || selectedPid === undefined || saving || loadingContext || controller.running} onClick={() => setTeamPickerOpen(true)}><Users size={15} />{tr('app.chooseChampions')}</button>
-              {preparationTeam && <button type="button" className="button ghost" disabled={preparationMatches || saving || loadingContext || controller.running} onClick={() => applyStrategyTeam(preparationTeam)}><Crosshair size={15} />{tr('app.useThePreparationScreenTeam')}</button>}
+              {preparationTeam && (preparationMatches ? <span className="team-synced"><Check size={14} />{tr('ui.synced')}</span> :
+                <button type="button" className="button ghost" disabled={saving || loadingContext || controller.running} onClick={() => applyStrategyTeam(preparationTeam)}><Crosshair size={15} />{tr('app.useThePreparationScreenTeam')}</button>)}
             </div>
             {teamUnsaved && <small className="team-card-note unsaved">{tr('app.teamChangedNotSavedYet')}</small>}
             {preparationTeam && !preparationMatches && <small className="team-card-note">{tr('app.thePreparationScreenTeamDiffers')}</small>}
@@ -3295,7 +3375,6 @@ function App() {
             <div className="section-heading"><span><Crosshair size={18} />{tr('app.battleGoals')}</span><em>{tr('app.trackedAutomatically')}</em></div>
             <div className="two-fields">
               {bossMode === 'chimera' && <label className="field"><span>{tr('app.bossDifficulty')}</span><select value={trialSearchDifficulty} onChange={(event) => changeTrialDifficulty(Number(event.target.value))}>{data?.difficulties.map((item) => <option key={item.difficultyId} value={item.difficultyId}>{bossDifficulty(item.difficulty) ?? item.difficulty}</option>)}</select></label>}
-              <label className="field"><span>{tr('app.maximumFreeRegroups')}</span><NumericInput value={objectives.maxRegroupRetries ?? 10} onValue={(value) => updateObjective('maxRegroupRetries', value)} /></label>
               <label className="field"><span>{tr('app.minimumDamageM')}</span><NumericInput decimal value={damageInMillions(objectives.minimumDamage)} onValue={(value) => updateObjective('minimumDamage', value * 1_000_000)} placeholder={tr('app.eG2')} /></label>
             </div>
             {bossMode === 'chimera' && <button className={`trial-trigger ${selectedTrials.length ? 'has-selection' : ''}`} onClick={() => setTrialOpen(true)}>
@@ -3315,7 +3394,6 @@ function App() {
               <span className="check-box">{openingForecastOn && <Check size={14} />}</span>
               <span><strong>{tr('app.simulateTheWholeBattleAt')}</strong><small>{bossMode === 'chimera' ? tr('app.whenTakingOverFromThe') : tr('app.hydraOpeningForecastHint')}</small></span>
             </button>
-            {bossMode === 'hydra' && !live.modeReady && <p className="mode-calibration"><Waves size={16} /><span><strong>{tr('app.waitingForTheFirstLive')}</strong>{tr('app.enterTheHydraPreparationScreen')}</span></p>}
           </section>
           </CollapsiblePanel>
 
@@ -3324,7 +3402,9 @@ function App() {
             <div className="run-status"><span className={controller.running ? 'pulse' : ''}><Bot size={19} /></span><span><small>{tr('app.takeoverStatus')}</small><strong>{backendText(controller.status)}</strong></span></div>
             <div className="run-actions">
               <button className="button pause" disabled={!controller.running} onClick={() => void stop()}><CirclePause size={19} />{tr('app.pause')}</button>
-              <button className="button start" aria-describedby={startDisabledReason && !controller.running ? 'start-disabled-reason' : undefined} disabled={Boolean(startDisabledReason)} onClick={() => void start()}><CirclePlay size={19} />{tr('app.start')}</button>
+              <button className="button start" title={startDisabledReason ? undefined : hydraSetupHint || undefined}
+                aria-describedby={startDisabledReason && !controller.running ? 'start-disabled-reason' : undefined}
+                disabled={Boolean(startDisabledReason || hydraSetupHint)} onClick={() => void start()}><CirclePlay size={19} />{tr('app.start')}</button>
             </div>
             {startDisabledReason && !controller.running && <p className="start-disabled-reason" id="start-disabled-reason">{startDisabledReason}</p>}
           </section>
@@ -3347,7 +3427,7 @@ function App() {
                   const key = groupKey(group.champion)
                   const groupHero = group.champion === null ? undefined : heroByRuntimeId(heroes, group.champion)
                   return <button type="button" key={key} aria-pressed={shownChampion === key} className={`${shownChampion === key ? 'active' : ''}${group.inTeam ? '' : ' outside'}`}
-                    onClick={() => setRuleChampionFilter(shownChampion === key ? null : key)}>
+                    title={groupHero?.name} onClick={() => setRuleChampionFilter(shownChampion === key ? null : key)}>
                     {group.champion === null ? <Users size={14} /> : <HeroAvatar hero={groupHero} size="sm" />}
                     <span>{group.champion === null ? tr('app.anyActingChampion') : groupHero?.name ?? tr('app.champion4', { typeId: group.champion })}</span><b>{group.entries.length}</b></button>
                 })}
@@ -3375,10 +3455,15 @@ function App() {
                   {entries.map(({ rule, index }) => {
                 const hero = heroes.find((item) => heroMatchesIds(item, ruleHeroIds(rule)))
                 const action = rule.action ?? {}
-                const firstPriority = Array.isArray(action.prioritySkills) && action.prioritySkills[0] && typeof action.prioritySkills[0] === 'object' ? action.prioritySkills[0] as JsonObject : undefined
-                const slot = typeof action.skillSlot === 'number' ? action.skillSlot : typeof firstPriority?.skillSlot === 'number' ? firstPriority.skillSlot : undefined
-                const skillTypeId = typeof action.skillTypeId === 'number' ? action.skillTypeId : typeof firstPriority?.skillTypeId === 'number' ? firstPriority.skillTypeId : undefined
-                const skill = hero?.skills.find((item) => skillTypeId ? item.typeId === skillTypeId : item.slot === slot)
+                const slot = typeof action.skillSlot === 'number' ? action.skillSlot : undefined
+                const skillTypeId = typeof action.skillTypeId === 'number' ? action.skillTypeId : undefined
+                const target = action.target as JsonObject | undefined
+                const ally = target?.type === 'allyPosition' ? team[Number(target.position) - 1]
+                  : target?.type === 'allyHeroTypeId' ? Number(target.heroTypeId) : undefined
+                const head = target?.type === 'hydraHeadPriority' ? hydraHeads.find(h => h.typeId === asNumberArray(target.headTypeIds)[0]) : undefined
+                const targetText = targetLabel(rule, heroes, hydraHeads)
+                const actionText = actionLabel(rule, heroes)
+                const skill = hero?.skills.find((item) => skillTypeId ? item.typeId === skillTypeId : item.slot === slot && (item.formIndex ?? 0) === (action.formIndex ?? 0))
                 const usage = ruleUsage.get(index + 1)
                 const usageMatches = usage !== undefined && usage.rule === (rule.name || backendRuleName(index + 1))
                 const mismatches = ruleMismatches(heroData, rule, heroes, team, hero)
@@ -3397,9 +3482,12 @@ function App() {
                     {bossMode === 'chimera' && <div className="form-pills">{ruleForms(rule).length >= ALL_FORMS.length
                       ? <span className="all" title={ALL_FORMS.map((form) => formLabel(form) ?? form).join(' · ')}>{tr('rules.allForms' as MessageKey)}</span>
                       : ruleForms(rule).map((form) => <span key={form} title={formLabel(form) ?? form}>{formShort(form) ?? form}</span>)}</div>}
-                    <HoverCard className="rule-action" inline={false} focusable={false} content={skill ? <SkillDetailCard hero={hero} skill={skill} slot={slot} /> : null}>
-                      <SkillIcon hero={hero} skill={skill} slot={slot} /><span><small>{tr('app.action')}</small><strong>{actionLabel(rule, heroes)}</strong></span></HoverCard>
-                    <div className="rule-target"><Crosshair size={16} /><span><small>{tr('app.target')}</small><strong>{targetLabel(rule, heroes, hydraHeads)}</strong></span></div>
+                    {action.type === 'defaultSkillPriority' ? <SkillOrder action={action} hero={hero} label={actionText} /> :
+                      <HoverCard className="rule-action" inline={false} focusable={false} content={skill ? <SkillDetailCard hero={hero} skill={skill} slot={slot} /> : null}>
+                        <SkillIcon hero={hero} skill={skill} slot={slot} /><span><small>{tr('app.action')}{(slot ?? skill?.slot) ? ' · A' + (slot ?? skill?.slot) : ''}</small><strong title={actionText}>{actionText}</strong></span></HoverCard>}
+                    <div className="rule-target" title={targetText}>
+                      {ally ? <HeroAvatar hero={heroByRuntimeId(heroes, ally)} typeId={ally} size="sm" /> : head ? <HydraHeadIcon head={head} size="sm" /> : <Crosshair size={16} />}
+                      <span><small>{tr('app.target')}</small><strong>{targetText === tr('app.eachSkillPicksALegal') ? tr('ui.auto') : targetText}</strong></span></div>
                     {action.type === 'defaultSkillPriority'
                       ? <div className="rule-condition"><small>{tr('app.defaultSkillRule')}</small><span>{action.formPolicies ? tr('app.setPerChimeraForm') : tr('app.skillsBlocked', { blockedSkillTypeIdsCount: asNumberArray(action.blockedSkillTypeIds).length })}</span></div>
                       : <HoverCard className="rule-condition" inline={false} focusable={false} content={<><strong>{tr('rules.fullLogicPreview' as MessageKey)}</strong><p>{conditionDescription(rule, effects, heroes, trials, true).full}</p></>}>
@@ -3434,7 +3522,7 @@ function App() {
 <section className="card completed-trials-card">
             <div className="completed-trials-heading">
               <span><BookOpenCheck size={20} /><strong>{tr('app.trialsCompletedThisRunAnd')}</strong></span>
-              <em>{completedTrials.length ? tr('app.trialsCompletedCount', { completedTrialsCount: completedTrials.length }) : tr('app.waitingForBattleProgress')}</em>
+              {completedTrials.length > 0 && <em>{tr('app.trialsCompletedCount', { completedTrialsCount: completedTrials.length })}</em>}
             </div>
             {completedTrials.length ? (
               <div className="completed-trials-list">
@@ -3453,7 +3541,7 @@ function App() {
           </section>
           </CollapsiblePanel> : <CollapsiblePanel key={`${bossMode}:heads`} id={`${bossMode}:heads`} title={tr('app.hydraStatus')} defaultOpen={false}>
 <section className="card completed-trials-card hydra-summary">
-            <div className="completed-trials-heading"><span><Waves size={20} /><strong>{tr('app.hydraBattleFocus')}</strong></span><em>{live.modeReady ? tr('app.stateConnected') : tr('app.waitingForTheHydraState')}</em></div>
+            <div className="completed-trials-heading"><span><Waves size={20} /><strong>{tr('app.hydraBattleFocus')}</strong></span></div>
             {(live.heads?.length ?? 0) > 0 ? <div className="live-hydra-heads">{live.heads?.map((liveHead, index) => {
               const identity = liveHead.canonicalTypeId ?? liveHead.typeId
               const catalogHead = hydraHeads.find((head) => head.typeId === identity)
@@ -3507,7 +3595,7 @@ function App() {
             {showLogs && <LogView key={bossMode} mode={bossMode} cursor={controller.logCursor} logs={controller.logs.slice(-200)} bufferHint={tr('rules.logRecentBuffer' as MessageKey, { count: 200 })} />}
           </section>
         </section>
-      </main>
+      </main>}
 
       <Dialog.Root open={profileDialog !== null} onOpenChange={(open) => { if (!open && !profileBusy) setProfileDialog(null) }}>
         <Dialog.Portal>
@@ -3559,6 +3647,7 @@ function App() {
         onClose={() => setTeamDialog(null)}
         heroName={heroNameOf}
         heroAvatar={heroAvatarOf}
+        skillSlot={(heroTypeId, skillTypeId) => heroByRuntimeId(heroes, heroTypeId)?.skills.find(skill => skill.typeId === skillTypeId)?.slot}
         skillName={(heroTypeId, skillTypeId) => heroByRuntimeId(heroes, heroTypeId)?.skills.find((skill) => skill.typeId === skillTypeId)?.name ?? `${skillTypeId}`} />
       <TeamPicker language={language} open={teamPickerOpen} teamSize={teamSize} bossMode={bossMode}
         catalogRevision={data?.catalogRevision}
@@ -3580,7 +3669,7 @@ function App() {
             </div>
             <div className="log-dialog-status"><span className={`status-dot ${controller.running ? 'online' : ''}`} /><strong>{backendText(controller.status)}</strong><em>{tr('app.entryCount', { logsCount: controller.logs.length })}</em></div>
             <LogView key={bossMode} mode={bossMode} cursor={controller.logCursor} logs={controller.logs} />
-            <div className="dialog-footer"><span>{tr('app.eachBossModeKeepsIts')}</span><div><button className="button ghost" onClick={() => void clearLogs()}><Trash2 size={15} />{tr('app.clearThisMode')}</button><Dialog.Close className="button primary">{tr('app.collapseRunLog')}</Dialog.Close></div></div>
+            <div className="dialog-footer"><span>{tr('app.eachBossModeKeepsIts')}</span><div><button className="button ghost" onClick={() => void exportDiagnostics()}><Download size={15} />{tr('app.exportDiagnostics')}</button><button className="button ghost" onClick={() => void clearLogs()}><Trash2 size={15} />{tr('app.clearThisMode')}</button><Dialog.Close className="button primary">{tr('app.collapseRunLog')}</Dialog.Close></div></div>
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import time
 from ctypes import wintypes
 from pathlib import Path
 
@@ -40,6 +41,8 @@ kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY
 kernel32.Process32NextW.restype = wintypes.BOOL
 kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+kernel32.GetProcessTimes.restype = wintypes.BOOL
 kernel32.QueryFullProcessImageNameW.argtypes = [
     wintypes.HANDLE,
     wintypes.DWORD,
@@ -110,6 +113,24 @@ def process_path(pid: int) -> str | None:
         kernel32.CloseHandle(handle)
 
 
+def process_started(pid: int) -> int | None:
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            return None
+        return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def process_age(pid: int) -> float | None:
+    ticks = process_started(pid)
+    return None if ticks is None else max(0.0, time.time() - (ticks - 116444736000000000) / 10_000_000)
+
+
 def raid_processes() -> dict[int, dict[str, object]]:
     snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if snapshot == INVALID_HANDLE_VALUE:
@@ -122,9 +143,12 @@ def raid_processes() -> dict[int, dict[str, object]]:
         while ok:
             if entry.szExeFile.casefold() == "raid.exe":
                 pid = int(entry.th32ProcessID)
+                ticks = process_started(pid)
                 found[pid] = {
                     "pid": pid,
                     "parentPid": int(entry.th32ParentProcessID),
+                    "started": ticks,
+                    "age": None if ticks is None else max(0.0, time.time() - (ticks - 116444736000000000) / 10_000_000),
                     "path": process_path(pid),
                     "windows": [],
                 }
@@ -151,6 +175,27 @@ def attach_windows(processes: dict[int, dict[str, object]]) -> None:
 
     if not user32.EnumWindows(callback, 0):
         raise ctypes.WinError(ctypes.get_last_error())
+
+
+def focus_game(pid: int) -> bool:
+    """Bring the chosen game's own visible window forward, including a minimized window."""
+    if type(pid) is not int or pid < 1:
+        return False
+    game = raid_processes().get(pid)
+    if not game or not is_supported_raid_executable(game.get("path")):
+        return False
+    attach_windows({pid: game})
+    windows = [w for w in game["windows"] if w.get("title")]
+    if len(windows) != 1:
+        return False
+    hwnd = wintypes.HWND(windows[0]["handle"])
+    owner = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+    if owner.value != pid:
+        return False
+    if user32.IsIconic(hwnd):
+        user32.ShowWindowAsync(hwnd, 9)  # SW_RESTORE
+    return bool(user32.SetForegroundWindow(hwnd))
 
 
 def main() -> int:

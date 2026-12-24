@@ -120,12 +120,16 @@ class HydraOfflinePolicySession:
     def __init__(self, strategy: dict[str, Any], *, require_rng: bool = False,
                  capability_memory: controller.SkillCapabilityMemory | None = None,
                  runtime_state: dict[str, Any] | None = None,
-                 team_selection: dict[str, Any] | None = None):
+                 team_selection: dict[str, Any] | None = None,
+                 owns_states: bool = False):
         if not isinstance(strategy, dict) or strategy.get("bossMode", "hydra") != "hydra":
             raise ValueError("A Hydra strategy snapshot is required")
         controller.require_list_execution(strategy)
         self.strategy = copy.deepcopy(strategy)
         self.require_rng = require_rng
+        # A runner hands over each state it parsed: the session then works on it in
+        # place instead of copying it at every decision.
+        self.owns_states = owns_states
         self.capability_memory = capability_memory or controller.SkillCapabilityMemory()
         self.runtime_state = runtime_state if runtime_state is not None else {}
         # Same shape as the lifecycle "battle" section the live controller
@@ -157,7 +161,7 @@ class HydraOfflinePolicySession:
         if issue:
             self.stopped = True
             return self._unknown(issue, supplied_state)
-        state = copy.deepcopy(supplied_state)
+        state = supplied_state if self.owns_states else copy.deepcopy(supplied_state)
         self.last_state = state
         battle = state["battle"]
         generation = state["battleGeneration"]

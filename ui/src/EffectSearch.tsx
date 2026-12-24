@@ -8,6 +8,7 @@ import { clampActiveOption } from './pickerUi'
 // Loaded at once (not lazily): menus open with their icons, which players know effects by.
 export function EffectGlyph({ icon, ready }: { icon?: string; ready: boolean }) {
   const [failed, setFailed] = useState(false)
+  useEffect(() => setFailed(false), [icon, ready])
   return icon && ready && !failed
     ? <img className="effect-glyph" src={`/api/asset/effect/${encodeURIComponent(icon)}`} alt="" onError={() => setFailed(true)} />
     : <Sparkles size={12} />

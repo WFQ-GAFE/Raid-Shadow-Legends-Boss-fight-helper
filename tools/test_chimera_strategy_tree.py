@@ -946,7 +946,6 @@ def main() -> int:
         }
     )
     for invalid_config in (
-        {"mode": "execute", "objectives": {"maxRegroupRetries": -1}, "rules": []},
         {"mode": "execute", "objectives": {"minimumDamage": True}, "rules": []},
         {"mode": "execute", "objectives": {"mandatoryTrialIds": [1, 1]}, "rules": []},
         {"mode": "execute", "objectives": {"onAllMetAtResult": "save"}, "rules": []},

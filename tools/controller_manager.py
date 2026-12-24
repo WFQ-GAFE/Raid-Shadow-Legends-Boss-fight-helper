@@ -14,12 +14,11 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any
-from agent_ipc import AgentIpc, reload_block_reason
+from typing import Any, Callable
+from agent_ipc import reload_block_reason
 from boss_modes import MODE_SPECS, normalize_mode, mode_spec
 from chimera_runtime import AGENT, PROJECT_ROOT, RESOURCE_ROOT as BUNDLE_ROOT, USER_STRATEGY, worker_command, require_expected_account
 from controller_pause import ControllerPauseEvent, signal_controller_pause
-from inject_probe import seed_battle_context, seed_selection_context
 from strategy_storage import atomic_write_json, revision
 from decision_journal import DecisionJournal
 from desktop_lifecycle import remove_session_file
@@ -325,45 +324,10 @@ class ControllerManager:
                 raise RuntimeError(check_payload.get("reason") or check.stderr.strip() or ui_text("manager.agentCheckFailed"))
 
             if check_payload.get("agentLoaded"):
-                reload_reason = reload_block_reason(check_payload.get("agentStatus"))
-                if reload_reason:
-                    raise RuntimeError(
-                        ui_text("manager.staleAgent")
-                    )
-
-            if check_payload.get("agentLoaded") and (
-                not check_payload.get("agentCompatible") or not check_payload.get("agentReady")
-            ):
-                previous_lifecycle: dict[str, Any] = {}
-                try:
-                    with AgentIpc(pid) as ipc:
-                        previous_lifecycle = ipc.lifecycle() or {}
-                except (FileNotFoundError, ValueError, OSError):
-                    pass
-                if previous_lifecycle.get("screen") == "result":
-                    raise RuntimeError(ui_text("manager.onResultScreen"))
-                self.append(ui_text("manager.updatingAgent"), boss_mode)
-                reload_result, reload_payload = self._run_injector([str(pid), "--reload"], 35)
-                if reload_result.returncode:
-                    raise RuntimeError(
-                        reload_payload.get("reason")
-                        or reload_result.stderr.strip()
-                        or ui_text("manager.agentUpdateFailed")
-                    )
-                screen = previous_lifecycle.get("screen")
-                self._check_cancelled()
-                if screen == "battle":
-                    context = (previous_lifecycle.get("battle") or {}).get("context")
-                    if isinstance(context, int) and context > 0:
-                        if not seed_battle_context(pid, AGENT, context).get("accepted"):
-                            raise RuntimeError(ui_text("manager.restoreBattleFailed"))
-                elif screen == "team_selection":
-                    context = (previous_lifecycle.get("selection") or {}).get("context")
-                    if isinstance(context, int) and context > 0:
-                        if not seed_selection_context(pid, AGENT, context).get("accepted"):
-                            raise RuntimeError(ui_text("manager.restoreTeamScreenFailed"))
-                require_expected_account(pid, account_name, user_id)
-                check_payload = {"agentLoaded": True, "agentCompatible": True, "agentReady": True}
+                if reload_block_reason(check_payload.get("agentStatus")) or not check_payload.get("agentCompatible"):
+                    raise RuntimeError(ui_text("manager.staleAgent"))
+                if not check_payload.get("agentReady"):
+                    raise RuntimeError(ui_text("runtime.initializing"))
 
             if not check_payload.get("agentLoaded"):
                 self.append(ui_text("manager.loadingAgent"), boss_mode)
@@ -528,3 +492,96 @@ class ControllerManager:
             self.worker_thread.join(timeout=max(timeout, 40.0))
         with self.lock:
             self.status = ui_text("manager.closed")
+
+
+class ControllerHub:
+    """One controller per game client: several accounts take over at once, each on its own.
+
+    Every client (game process id) gets its own ControllerManager: its own controller process,
+    pause event, status, logs and decision journal. A client without one reads as stopped.
+    """
+
+    def __init__(self, factory: Callable[[], ControllerManager] = ControllerManager) -> None:
+        self.lock = threading.RLock()
+        self.factory = factory
+        self.managers: dict[int, ControllerManager] = {}
+        self.idle = factory()  # what a client without a controller shows
+        self.closing = False
+
+    @staticmethod
+    def _pid(pid: Any) -> int | None:
+        return pid if isinstance(pid, int) and not isinstance(pid, bool) else None
+
+    def manager(self, pid: Any) -> ControllerManager:
+        """The client's controller, made on first use (the idle one for no client)."""
+        key = self._pid(pid)
+        if key is None:
+            return self.idle
+        with self.lock:
+            manager = self.managers.get(key)
+            if manager is None:
+                manager = self.managers[key] = self.factory()
+            return manager
+
+    def existing(self, pid: Any) -> ControllerManager:
+        key = self._pid(pid)
+        with self.lock:
+            return self.managers.get(key, self.idle) if key is not None else self.idle
+
+    def start(self, pid: int, account_name: str, user_id: int, boss_mode: str, **options: Any) -> None:
+        with self.lock:
+            if self.closing:
+                raise RuntimeError(ui_text("manager.closing"))
+            manager = self.manager(pid)
+        manager.start(pid, account_name, user_id, boss_mode, **options)
+
+    def stop(self, pid: Any) -> None:
+        manager = self.existing(pid)
+        if manager is not self.idle:
+            manager.stop(pid)
+
+    def snapshot(self, pid: Any = None, log_mode: str | None = None, after: str | None = None) -> dict[str, Any]:
+        return self.existing(pid).snapshot(log_mode, after)
+
+    def clear_logs(self, pid: Any, boss_mode: str) -> None:
+        self.existing(pid).clear_logs(boss_mode)
+
+    def running(self, pid: Any) -> bool:
+        manager = self.existing(pid)
+        return manager is not self.idle and bool(manager.snapshot().get("running"))
+
+    def activities(self) -> dict[int, str]:
+        """The clients with a running controller and its boss mode."""
+        with self.lock:
+            managers = dict(self.managers)
+        result: dict[int, str] = {}
+        for pid, manager in managers.items():
+            snapshot = manager.snapshot()
+            if snapshot.get("running"):
+                result[pid] = str(snapshot.get("bossMode") or "")
+        return result
+
+    def running_pids(self) -> list[int]:
+        return sorted(self.activities())
+
+    def any_running(self) -> bool:
+        return bool(self.activities())
+
+    def request_shutdown(self) -> None:
+        with self.lock:
+            self.closing = True
+            managers = [self.idle, *self.managers.values()]
+        for manager in managers:
+            manager.request_shutdown()
+
+    def shutdown(self, timeout: float = 8.0) -> None:
+        """Every controller stops; they wind down side by side."""
+        self.request_shutdown()
+        with self.lock:
+            managers = [self.idle, *self.managers.values()]
+        threads = [threading.Thread(target=manager.shutdown, args=(timeout,), daemon=True,
+                                    name="controller-shutdown") for manager in managers]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=max(timeout, 40.0) + 5.0)

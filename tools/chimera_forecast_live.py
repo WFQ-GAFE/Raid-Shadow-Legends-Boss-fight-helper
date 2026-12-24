@@ -33,7 +33,7 @@ from convert_hydra_replay_source import ConversionError, convert
 from engine_prestart import EnginePrestarter
 from hydra_forecast_live import (PRESTART_ROOT, ForecastSetupError, ensure_runtime_bundle, game_build_directory,
                                  newest_static_data, probe_source)
-from simulation_common import write_run
+from simulation_common import DAMAGE_CHECK_WINDOWS, damage_checked, decision_damage_parity, write_run
 from strategy_storage import atomic_write_json
 from ui_text import ui_text
 
@@ -79,6 +79,17 @@ def evaluate_forecast(config: dict[str, Any], result: dict[str, Any]) -> dict[st
     missing = [item["trialId"] for item in summary.get("mandatory", []) if not item.get("completed")]
     goals_met = not missing and damage >= minimum
     status = result.get("status")
+    if status == "decided":
+        # Ended once a required trial was past its last window: the damage is not final.
+        event = next((item for item in result.get("objectiveEvents") or []
+                      if isinstance(item, dict) and item.get("event") == "mandatory_trials_impossible"), None)
+        impossible = [int(item) for item in (event or {}).get("trialIds") or []]
+        verdict = "retry" if impossible else "unavailable"
+        return {"verdict": verdict, "cause": "mandatory" if impossible else None, "goalsMet": False,
+                "missingTrialIds": missing, "impossibleTrialIds": impossible,
+                "impossibleBossTurn": (event or {}).get("bossTurn"), "damage": None, "minimumDamage": minimum,
+                "damageSoFar": summary.get("damageSoFar"),
+                "bossTurns": summary.get("bossTurns"), "stuck": None, "summary": summary}
     if status == "stuck":
         verdict = "continue" if goals_met else "retry"
         cause = "stuck"
@@ -100,7 +111,7 @@ def live_window(state: dict[str, Any]) -> dict[str, Any] | None:
     words = (list(rng["words"]) if isinstance(rng, dict) and rng.get("available") is True
              and isinstance(rng.get("words"), list) and rng.get("turn") == battle.get("turn") else None)
     return {"turn": battle["turn"], "playerTurnCount": battle.get("playerTurnCount"),
-            "activeHeroId": state.get("activeHeroId"), "words": words}
+            "activeHeroId": state.get("activeHeroId"), "words": words, "damage": battle.get("currentDamage")}
 
 
 def window_difference(result: dict[str, Any], window: dict[str, Any], command: dict[str, Any] | None) -> str | None:
@@ -120,6 +131,11 @@ def window_difference(result: dict[str, Any], window: dict[str, Any], command: d
     if command is not None and decision.get("status") == "command" and (
             decision.get("skillTypeId") != command["skillTypeId"] or decision.get("targetId") != command["targetId"]):
         return ui_text("chimeraForecast.turnCommandDiffers", turn=turn)
+    # Same turn order and random state, yet another damage: the simulation counts damage
+    # differently from the game, so its total is not the game's.
+    if decision_damage_parity(result.get("decisions") or [], turn, window.get("damage")) == "differs":
+        return ui_text("chimeraForecast.turnDamageDiffers", turn=turn, live=damage_text(window["damage"]),
+                       forecast=damage_text(decision.get("damage")))
     return None
 
 
@@ -150,6 +166,8 @@ class _Battle:
     job: _Job | None = None
     windows: dict[int, dict[str, Any]] = field(default_factory=dict)
     commands: dict[int, dict[str, Any]] = field(default_factory=dict)
+    # Live turns seen when a damage-only verdict was put off for want of a damage to check.
+    awaiting_windows: int | None = None
     result: dict[str, Any] | None = None
     evaluation: dict[str, Any] | None = None
     divergence_reported: bool = False
@@ -206,7 +224,8 @@ class ChimeraForecastMonitor:
         job = current.job if current else None
         return (current is not None and current.generation == state.get("battleGeneration")
                 and current.status == "running" and job is not None and job.thread is not None
-                and not job.thread.is_alive())
+                and not job.thread.is_alive()
+                and (current.awaiting_windows is None or len(current.windows) > current.awaiting_windows))
 
     def observe(self, config: dict[str, Any], state: dict[str, Any], *, capture: Any,
                 capability_memory: Any) -> ChimeraForecastRetry | None:
@@ -345,7 +364,8 @@ class ChimeraForecastMonitor:
                 result = self.runner(probe, folder / "packed", strategy, capability_memory=memory,
                                      static_state=static_state, team_selection=team,
                                      start_selection=start_selection if isinstance(start_selection, dict) else None,
-                                     timeout_seconds=SIMULATION_TIMEOUT_SECONDS, cancel=job.cancel, engine=engine)
+                                     timeout_seconds=SIMULATION_TIMEOUT_SECONDS, cancel=job.cancel, engine=engine,
+                                     stop_when_decided=True)
                 job.result = result
                 job.record = self._save(strategy, provenance, folder.name, result)
             except (ForecastSetupError, ConversionError, OSError, ValueError) as error:
@@ -396,6 +416,17 @@ class ChimeraForecastMonitor:
         result = job.result
         strategy = current.strategy or {}
         evaluation = evaluate_forecast(strategy, result)
+        if (evaluation["verdict"] == "retry" and evaluation["cause"] == "damage" and current.windows
+                and not any(window_difference(result, current.windows[turn], current.commands.get(turn))
+                            for turn in current.windows)
+                and not damage_checked(result.get("decisions") or [], current.windows)):
+            # The regroup would rest on the simulated damage alone, and no live turn has
+            # confirmed yet that the simulation counts damage as the game does.
+            if len(current.windows) < DAMAGE_CHECK_WINDOWS:
+                current.awaiting_windows = len(current.windows)
+                return None
+            self._give_up(ui_text("chimeraForecast.noLiveTurns"), "no_live_windows")
+            return None
         current.evaluation = evaluation
         if evaluation["verdict"] == "unavailable":
             self._give_up(ui_text("chimeraForecast.unfinished", reason=str(result.get("reason"))), str(result.get("reason") or "no_result"))
@@ -413,9 +444,18 @@ class ChimeraForecastMonitor:
         record_id = job.record.name if job.record else None
         checked = len(current.windows)
         missing = evaluation["missingTrialIds"]
-        damage_note = ui_text("chimeraForecast.damage", damage=damage_text(evaluation["damage"]),
-                              hasMinimum=evaluation["minimumDamage"] > 0, minimum=damage_text(evaluation["minimumDamage"]))
-        trial_note = (ui_text("chimeraForecast.trialsDone") if not missing
+        impossible = evaluation.get("impossibleTrialIds")
+        damage_note = None if evaluation["damage"] is None else ui_text(
+            "chimeraForecast.damage", damage=damage_text(evaluation["damage"]),
+            hasMinimum=evaluation["minimumDamage"] > 0, minimum=damage_text(evaluation["minimumDamage"]))
+        so_far = evaluation.get("damageSoFar")
+        if damage_note is None and isinstance(so_far, (int, float)) and not isinstance(so_far, bool):
+            # Ended once the regroup was certain: the damage up to that Boss turn, not the battle's.
+            damage_note = ui_text("chimeraForecast.damageSoFar", bossTurn=evaluation.get("bossTurns"),
+                                  damage=damage_text(so_far))
+        trial_note = (ui_text("chimeraForecast.trialsImpossible", bossTurn=evaluation.get("impossibleBossTurn"),
+                              trials=", ".join(map(str, impossible))) if impossible
+                      else ui_text("chimeraForecast.trialsDone") if not missing
                       else ui_text("chimeraForecast.trialsMissing", trials=", ".join(map(str, missing))))
         stuck = evaluation.get("stuck") if isinstance(evaluation.get("stuck"), dict) else None
         stuck_note = None
@@ -451,7 +491,8 @@ class ChimeraForecastMonitor:
         evaluation = current.evaluation
         if evaluation:
             payload.update({key: evaluation.get(key) for key in
-                            ("verdict", "cause", "goalsMet", "missingTrialIds", "damage", "minimumDamage", "bossTurns")})
+                            ("verdict", "cause", "goalsMet", "missingTrialIds", "damage", "minimumDamage", "bossTurns",
+                             "damageSoFar")})
             stuck = evaluation.get("stuck")
             if isinstance(stuck, dict):
                 payload["stuck"] = {key: stuck.get(key) for key in

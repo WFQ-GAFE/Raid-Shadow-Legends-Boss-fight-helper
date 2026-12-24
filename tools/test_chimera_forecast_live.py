@@ -18,7 +18,8 @@ def result(*, completed=True, damage=2000.0, status="complete", words=(1, 2, 3, 
     trial = {"id": 8000602, "started": True, "completed": completed, "currentRaw": ONE if completed else 0,
              "targetRaw": ONE, "selfTurnWhichCompleted": 3 if completed else -1}
     decisions = [{"turn": turn, "playerTurnCount": turn - 1, "activeHeroId": 1, "status": "command",
-                  "skillTypeId": skill, "targetId": 5, "rule": "r", "ruleIndex": None} for turn in (1, 2, 3)]
+                  "skillTypeId": skill, "targetId": 5, "rule": "r", "ruleIndex": None,
+                  "damage": damage / 3 * (turn - 1)} for turn in (1, 2, 3)]
     actions = [{"turn": turn, "bossTurns": 0, "form": 0, "actorId": 1, "actorTypeId": 7001, "source": "policy",
                 "skillTypeId": skill, "targetId": 5, "damage": damage / 3, "trials": [], "deaths": [],
                 "autoReason": "", "rng": list(words)} for turn in (1, 2, 3)]
@@ -31,9 +32,9 @@ def result(*, completed=True, damage=2000.0, status="complete", words=(1, 2, 3, 
     return value
 
 
-def state(turn, *, generation=5, words=(1, 2, 3, 4)):
+def state(turn, *, generation=5, words=(1, 2, 3, 4), damage=None):
     return {"bossMode": "chimera", "battleGeneration": generation, "pid": 1, "activeHeroId": 1,
-            "battle": {"turn": turn, "playerTurnCount": turn - 1},
+            "battle": {"turn": turn, "playerTurnCount": turn - 1, "currentDamage": damage},
             "battleRandom": {"available": True, "turn": turn, "words": list(words)},
             "heroes": [{"typeId": 7001, "name": "测试英雄"}]}
 
@@ -56,7 +57,7 @@ def monitor(root: Path, forecast: dict, messages: list[str]) -> ChimeraForecastM
                                   work_root=root / "records")
 
 
-def run(forecast: dict, live_words=(1, 2, 3, 4), command_skill=101):
+def run(forecast: dict, live_words=(1, 2, 3, 4), command_skill=101, live_damage=None):
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         messages: list[str] = []
@@ -65,7 +66,10 @@ def run(forecast: dict, live_words=(1, 2, 3, 4), command_skill=101):
         assert watcher.observe(CONFIG, state(1, words=live_words), capture=capture, capability_memory=None) is None
         watcher.observe_command(state(1), skill_type_id=command_skill, target_id=5)
         watcher.battle.job.thread.join()
-        retry = watcher.observe(CONFIG, state(2, words=live_words), capture=capture, capability_memory=None)
+        if live_damage is None:
+            live_damage = forecast["decisions"][1].get("damage") if len(forecast.get("decisions") or []) > 1 else None
+        retry = watcher.observe(CONFIG, state(2, words=live_words, damage=live_damage), capture=capture,
+                                capability_memory=None)
         record = watcher.battle.job.record
         summary = json.loads((record / "summary.json").read_text("utf-8")) if record else None
         return retry, watcher, messages, summary
@@ -90,6 +94,47 @@ def test_verdicts() -> None:
     assert evaluate_forecast(CONFIG, result(status="partial"))["verdict"] == "unavailable"
 
 
+def decided(trial_ids=(8000602,), boss_turn=51):
+    value = result(completed=False, status="decided")
+    value["decidedEarly"] = True
+    value["objectiveEvents"] = ([{"event": "mandatory_trials_impossible", "bossTurn": boss_turn,
+                                  "trialIds": list(trial_ids)}] if trial_ids else [])
+    return value
+
+
+def test_a_simulation_ended_at_an_impossible_trial_regroups_with_its_damage_so_far() -> None:
+    evaluation = evaluate_forecast(CONFIG, decided())
+    assert evaluation["verdict"] == "retry" and evaluation["cause"] == "mandatory"
+    assert evaluation["impossibleTrialIds"] == [8000602] and evaluation["impossibleBossTurn"] == 51
+    # No battle total; the damage up to the Boss turn it stopped on instead.
+    assert evaluation["damage"] is None and evaluation["damageSoFar"] == 2000.0
+    # Ended early without the event that justifies it: no verdict.
+    assert evaluate_forecast(CONFIG, decided(trial_ids=()))["verdict"] == "unavailable"
+    asked: dict = {}
+    forecast = decided()
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        messages: list[str] = []
+        watcher = monitor(root, forecast, messages)
+        watcher.runner = lambda *args, **kwargs: (asked.update(kwargs), forecast)[1]
+        capture = Capture(root / "capture")
+        assert watcher.observe(CONFIG, state(1), capture=capture, capability_memory=None) is None
+        watcher.observe_command(state(1), skill_type_id=101, target_id=5)
+        watcher.battle.job.thread.join()
+        retry = watcher.observe(CONFIG, state(2), capture=capture, capability_memory=None)
+        summary = json.loads((watcher.battle.job.record / "summary.json").read_text("utf-8"))
+    assert asked.get("stop_when_decided") is True
+    assert retry is not None and retry.cause == "mandatory"
+    text = render(messages[-1], "zh-CN")
+    assert "Boss 第 51 回合已无法完成：8000602" in text and "预计伤害" not in text and "执行免费重整" in text
+    assert "截至 Boss 第 20 回合伤害 2.0K" in text
+    assert watcher.telemetry()["damageSoFar"] == 2000.0
+    run_summary = summary["runs"][0]
+    assert run_summary["status"] == "decided" and run_summary["damage"] is None
+    assert run_summary["bossDamageTaken"] is None and run_summary["damageSoFar"] == 2000.0
+    assert summary["aggregate"]["finishedRuns"] == 1 and summary["aggregate"]["battleEndRuns"] == 0
+
+
 def test_predicted_failure_asks_for_a_regroup_and_saves_a_report() -> None:
     retry, watcher, messages, summary = run(result(completed=False))
     assert retry is not None and retry.cause == "mandatory"
@@ -98,6 +143,21 @@ def test_predicted_failure_asks_for_a_regroup_and_saves_a_report() -> None:
     assert summary["kind"] == "battle" and summary["verdict"]["reason"] == "retry"
     assert summary["runs"][0]["mandatory"][0]["completed"] is False
     assert "执行免费重整" in render(messages[-1], "zh-CN")
+
+
+def test_live_damage_must_agree_with_the_simulation() -> None:
+    # The game shows more damage than the simulation counted at the same turn: not this battle.
+    retry, watcher, messages, _ = run(result(completed=False), live_damage=900_000.0)
+    assert retry is None and watcher.battle.reason == "live_turn_differs"
+    assert "实战伤害 900.0K，模拟为 667" in render(messages[-1], "zh-CN")
+    # One action behind is the same battle.
+    retry, _, _, _ = run(result(completed=False), live_damage=300.0)
+    assert retry is not None and retry.cause == "mandatory"
+    # A regroup for the damage goal alone waits for a live turn whose damage agrees.
+    retry, watcher, _, _ = run(result(damage=10.0), live_damage=0.0)
+    assert retry is None and watcher.battle.status == "running"
+    retry, _, _, _ = run(result(damage=900.0))
+    assert retry is not None and retry.cause == "damage"
 
 
 def test_goals_met_continue() -> None:

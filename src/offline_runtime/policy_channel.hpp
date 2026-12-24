@@ -7,9 +7,11 @@
 
 // Where an offline battle spends its time, reported with the result
 // ("phaseMs"): the decision state, waiting for the policy, building the
-// player's or the enemy's command, applying it, and everything else.
+// player's or the enemy's command, applying it, trying a move on a copy,
+// the paced collections (gc_pacing.hpp), and everything else.
 struct PhaseTiming {
-    enum Phase { kOther, kDecisionState, kPolicyWait, kPlayerCommand, kEnemyAi, kApply, kLookahead, kCount };
+    enum Phase { kOther, kDecisionState, kPolicyWait, kPlayerCommand, kEnemyAi, kApply, kLookahead, kCollect,
+                 kCount };
     std::uint64_t spent[kCount]{};
     std::uint64_t last = now();
     static std::uint64_t now() {
@@ -26,7 +28,7 @@ struct PhaseTiming {
         LARGE_INTEGER frequency{};
         QueryPerformanceFrequency(&frequency);
         static const char* names[kCount] = {"other", "decisionState", "policyWait", "playerCommand", "enemyAi", "apply",
-                                            "lookahead"};
+                                            "lookahead", "collect"};
         std::string result = "{";
         for (int phase = 0; phase < kCount; ++phase) {
             char value[48];

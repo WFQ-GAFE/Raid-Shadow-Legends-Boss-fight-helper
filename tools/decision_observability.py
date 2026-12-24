@@ -129,13 +129,11 @@ def decision_details(state: dict, decision: Any) -> dict:
 
 def devour_details(runtime: dict, config: dict, trigger: Any = None) -> dict:
     tracker = runtime.get("hydraDevourTracker", {})
-    maximum = int(config.get("objectives", {}).get("maxRegroupRetries", 10))
     used = int(runtime.get("regroupRetries", 0))
     return {
         "armed": tracker.get("armed") is True,
         "sequence": tracker.get("sequence", []),
-        "retriesUsed": used, "retriesMaximum": maximum,
-        "retriesRemaining": max(0, maximum - used) if maximum > 0 else None,
+        "retriesUsed": used,
         "trigger": ({"conditionIndex": trigger.condition_index + 1,
                      "markIndex": trigger.mark_index, "hero": trigger.actual_hero_name}
                     if trigger is not None else None),

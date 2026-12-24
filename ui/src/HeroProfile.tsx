@@ -3,7 +3,7 @@ import * as Dialog from '@radix-ui/react-dialog'
 import { Crown, Sparkles, X, Zap } from 'lucide-react'
 import { translate, type UiLanguage, useI18n } from './i18n'
 import { championKit, effectInfo, type AppliedEffect, type EffectLike, type HeroData, type RosterHero } from './heroData'
-import { STAT_ORDER, auraApplies, auraText, labeler, readableName, type Labeler } from './heroLabels'
+import { DISPLAY_STATS, auraApplies, auraText, labeler, readableName, type Labeler } from './heroLabels'
 import { describeFormula, type FormulaContext } from './formula'
 
 // A champion's profile from the game's static data: affinity, faction, role,
@@ -147,7 +147,7 @@ export function HeroProfile({ language, data, dataState, effects, typeId, roster
                 <section className="hero-profile-section">
                   <h4>{t('profile.baseStatsLevelWithoutGear', { ascension: kit.ascension ?? 0 })}</h4>
                   <div className="hero-profile-stats">
-                    {STAT_ORDER.map((stat, index) => <span key={stat}><small>{labels.stat(stat)}</small>
+                    {DISPLAY_STATS.map(({ stat, index }) => <span key={stat}><small>{labels.stat(stat)}</small>
                       <strong>{index >= 6 ? `${kit.forms[0].stats[index]}%` : kit.forms[0].stats[index].toLocaleString()}</strong></span>)}
                   </div>
                 </section>

@@ -20,7 +20,8 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 
-from agent_ipc import AGENT_BUILD_ID, COMMAND_VERSION, AgentIpc, read_agent_status, reload_block_reason
+from agent_ipc import AGENT_BUILD_ID, AGENT_STATE_FAILED, AGENT_STATE_READY, COMMAND_VERSION, AgentIpc, read_agent_status
+from named_mutex import NamedMutex
 from chimera_inventory import inspect_pe
 from raid_processes import is_supported_raid_executable, raid_processes
 
@@ -420,7 +421,7 @@ def remote_export_address(
 
 
 def run_remote_function(
-    process: int, function: int, parameter: int | None = None
+    process: int, function: int, parameter: int | None = None, timeout_ms: int = 15000
 ) -> dict[str, object]:
     thread_id = wintypes.DWORD()
     thread = kernel32.CreateRemoteThread(
@@ -435,7 +436,7 @@ def run_remote_function(
     if not thread:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        wait = kernel32.WaitForSingleObject(thread, 15000)
+        wait = kernel32.WaitForSingleObject(thread, timeout_ms)
         if wait == WAIT_TIMEOUT:
             raise TimeoutError("Remote function did not finish")
         if wait != WAIT_OBJECT_0:
@@ -448,19 +449,68 @@ def run_remote_function(
         kernel32.CloseHandle(thread)
 
 
+UNLOAD_EXPORT = b"RaidChimeraAgentUnload"
+# RaidChimeraAgentUnload's answers other than 1 (unloaded).
+UNLOAD_BUSY = 2
+UNLOAD_REASONS = {
+    2: "game_thread_busy", 3: "window_subclassed", 4: "hooks_not_disabled", 5: "window_not_restored",
+    6: "agent_not_running", 7: "game_thread_no_answer", 8: "hooks_still_running",
+}
+
+
+def agent_has_export(pid: int, module_name: str, export: bytes) -> bool:
+    """Whether the loaded agent exports this function (read only)."""
+    process = kernel32.OpenProcess(PROCESS_RIGHTS, False, pid)
+    if not process:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        remote_export_address(process, pid, module_name, export)
+        return True
+    except RuntimeError:
+        return False
+    finally:
+        kernel32.CloseHandle(process)
+
+
+def module_loaded(pid: int, module_name: str) -> bool:
+    try:
+        remote_module_base(pid, module_name)
+        return True
+    except RuntimeError:
+        return False
+
+
 def unload(pid: int, module_name: str, dll: Path) -> dict[str, object]:
+    """Unload the agent: its safe unload when it has one (any build), else the same-build shutdown.
+
+    The DLL is freed only after the agent said its hooks, timers and window procedure are gone.
+    """
     module_base = remote_module_base(pid, module_name)
     process = kernel32.OpenProcess(PROCESS_RIGHTS, False, pid)
     if not process:
         raise ctypes.WinError(ctypes.get_last_error())
     remote_thread = None
     try:
-        shutdown_address = remote_export_address(
-            process, pid, module_name, b"RaidChimeraAgentShutdown"
-        )
-        shutdown_result = run_remote_function(process, shutdown_address)
-        if shutdown_result["result"] == 0:
-            raise RuntimeError("Agent shutdown export returned false")
+        try:
+            unload_address = remote_export_address(process, pid, module_name, UNLOAD_EXPORT)
+        except RuntimeError:
+            unload_address = None
+        if unload_address is not None:
+            for attempt in range(6):
+                shutdown_result = run_remote_function(process, unload_address, timeout_ms=30000)
+                if shutdown_result["result"] != UNLOAD_BUSY:
+                    break
+                time.sleep(0.5)
+            if shutdown_result["result"] != 1:
+                code = int(shutdown_result["result"])
+                raise RuntimeError(f"Agent unload refused: {UNLOAD_REASONS.get(code, code)}")
+        else:
+            shutdown_address = remote_export_address(
+                process, pid, module_name, b"RaidChimeraAgentShutdown"
+            )
+            shutdown_result = run_remote_function(process, shutdown_address)
+            if shutdown_result["result"] == 0:
+                raise RuntimeError("Agent shutdown export returned false")
 
         local_kernel32 = kernel32.GetModuleHandleW("kernel32.dll")
         local_free_library = kernel32.GetProcAddress(local_kernel32, b"FreeLibrary")
@@ -492,10 +542,18 @@ def unload(pid: int, module_name: str, dll: Path) -> dict[str, object]:
             raise ctypes.WinError(ctypes.get_last_error())
         if exit_code.value == 0:
             raise RuntimeError("Remote FreeLibrary returned false")
+        # A module loaded more than once needs as many frees before a new one can load.
+        extra_frees = 0
+        while module_loaded(pid, module_name) and extra_frees < 4:
+            extra_frees += 1
+            run_remote_function(process, remote_free_library, module_base)
+        if module_loaded(pid, module_name):
+            raise RuntimeError("Agent module is still loaded after FreeLibrary")
         return {
             "shutdown": shutdown_result,
             "threadId": thread_id.value,
             "freeLibraryResult": exit_code.value,
+            "extraFrees": extra_frees,
             "previousModuleBase": module_base,
         }
     finally:
@@ -604,6 +662,19 @@ REQUEST_BONUSES_BY_TYPE = 1  # ids are hero type ids
 REQUEST_TEAM_DATA = 2  # the heroes' full data, into the team_data slot
 REQUEST_ROSTER = 3  # the account's champion list, into the team_data slot (ids unused)
 REQUEST_SKILL_TYPES = 4  # static skills by skill type id (names, descriptions, cooldowns), into the team_data slot
+REQUEST_QUESTS = 5  # the account's periodic and advanced quests, into the team_data slot (ids unused)
+REQUEST_CLAIM_QUESTS = 6  # claim every ready quest reward like the game's "claim all" (team_data slot)
+REQUEST_PVE_STAGES = 7  # campaign and dungeon stage records: passed, wins, last battle, energy (team_data slot)
+REQUEST_PVE_OPEN = 8  # ids [stage, view]: open a passed stage's team selection (team_data slot)
+REQUEST_PVE_START = 9  # ids [stage, runs]: start it with the dialog's team, game auto battle (team_data slot)
+REQUEST_ARENA_STATE = 10  # ids [arena]: Classic (1) or Tag Team (2) Arena opponents, tokens, refresh (team_data slot)
+REQUEST_ARENA_OPEN = 11  # ids [arena, opponent id parts]: open that opponent's team selection (team_data slot)
+REQUEST_ARENA_START = 12  # ids [arena, opponent id parts]: start it with the dialog's team (team_data slot)
+REQUEST_ARENA_REFRESH = 13  # ids [arena]: the free opponent refresh, never the paid one (team_data slot)
+REQUEST_ARENA_UI = 14  # ids [arena, step]: 1 the result screen's button, 2 open the arena list (team_data slot)
+REQUEST_UI_STATE = 15  # ids [1]: the screens that show, for moving through them (team_data slot)
+REQUEST_UI_PRESS = 16  # ids [button, argument]: one button on a screen, as a click (team_data slot)
+REQUEST_GLOBAL_EVENTS = 20  # [2]: solo events and tournaments for the selected account
 REQUEST_HYDRA = 0x100
 
 
@@ -928,12 +999,12 @@ def main() -> int:
         "--check-only", action="store_true", help="Only check whether the agent is loaded"
     )
     parser.add_argument(
-        "--unload", action="store_true", help="Unload only the exact project agent module"
+        "--unload", action="store_true", help=argparse.SUPPRESS
     )
     parser.add_argument(
         "--reload",
         action="store_true",
-        help="Unload an existing exact project agent module before probing",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--command-probe",
@@ -1010,7 +1081,9 @@ def main() -> int:
                 },
                 output,
             )
-        except RuntimeError:
+        except RuntimeError as error:
+            if "Remote module not found" not in str(error):
+                return fail("module_check_failed", output, pid=args.pid, error=str(error))
             emit(
                 {"ok": True, "pid": args.pid, "agentLoaded": False},
                 output,
@@ -1108,34 +1181,66 @@ def main() -> int:
             return fail("command_queue_failed", output, pid=args.pid, error=str(error))
         return 0
 
-    if args.unload:
-        try:
-            result = unload(args.pid, agent.name, agent)
-            emit({"ok": True, "pid": args.pid, "unload": result}, output)
-        except Exception as error:
-            return fail("unload_failed", output, pid=args.pid, error=str(error))
-        return 0
+    if args.unload or args.reload:
+        return fail("live_agent_replacement_disabled", output, pid=args.pid, action="fully_close_and_restart_raid")
 
-    reload_result: dict[str, object] | None = None
-    if args.reload:
-        status = read_agent_status(args.pid)
-        reason = reload_block_reason(status)
-        if reason:
-            return fail(
-                reason,
-                output,
-                pid=args.pid,
-                action="fully_close_and_restart_raid",
-                agentStatus=status,
-            )
+    # Hold the cross-process lease from the final module check through pipe teardown.
+    lease = NamedMutex(rf"Local\RSLBossHelper.AgentLoad.{args.pid}")
+    try:
+        lease.acquire()
+    except RuntimeError:
+        return fail("agent_load_in_progress", output, pid=args.pid)
+    try:
         try:
-            reload_result = unload(args.pid, agent.name, agent)
+            remote_module_base(args.pid, agent.name)
         except RuntimeError as error:
             if "Remote module not found" not in str(error):
-                return fail("reload_unload_failed", output, pid=args.pid, error=str(error))
-        except Exception as error:
-            return fail("reload_unload_failed", output, pid=args.pid, error=str(error))
+                raise
+        else:
+            return fail("agent_already_loaded", output, pid=args.pid)
+        if read_agent_status(args.pid) is not None:
+            return fail("agent_state_already_present", output, pid=args.pid)
+        return load_fresh_agent(args, agent, target_file, output)
+    except OSError as error:
+        return fail("agent_load_unavailable", output, pid=args.pid, error=str(error))
+    finally:
+        lease.close()
 
+
+def wait_startup_report(pid, result_queue):
+    """The shared status can report a final failure even if the startup pipe never connects."""
+    deadline = time.monotonic() + 90
+    finished = None
+    observed = []
+    while True:
+        try:
+            ok, result = result_queue.get(timeout=0.2)
+            if observed and ok and isinstance(result, dict):
+                result["startupErrors"] = observed
+            return ok, result
+        except queue.Empty:
+            now = time.monotonic()
+            if now >= deadline:
+                raise
+        status = read_agent_status(pid) or {}
+        if status.get("compatible") and len(observed) < 5:
+            try:
+                with AgentIpc(pid) as ipc:
+                    message = (ipc.diagnostic() or "").split(" ", 1)[0]
+                if (message.startswith(("hook_", "minhook_", "window_dispatch_", "publish_"))
+                        and message.endswith(("_failed", "_invalid")) and message not in observed):
+                    observed.append(message[:96])
+            except (OSError, ValueError):
+                pass
+        if status.get("compatible") and status.get("readyState") in (AGENT_STATE_READY, AGENT_STATE_FAILED):
+            if finished is None:
+                finished = now
+            if not status.get("ready") and now - finished >= 3:
+                return True, {"startupReportMissing": True, "startupErrors": observed, "readyState": status["readyState"],
+                              "hooksReady": bool(status.get("hooksReady"))}
+
+
+def load_fresh_agent(args, agent, target_file, output):
     pipe = create_result_pipe(args.pid)
     load_result: dict[str, object] | None = None
     result_queue, result_reader = start_result_reader(pipe)
@@ -1145,7 +1250,7 @@ def main() -> int:
             # A complete static hero catalog resolves several thousand localized
             # strings on first load.  Keep this comfortably above normal startup
             # time so the reader does not abandon a healthy agent mid-export.
-            succeeded, result_or_error = result_queue.get(timeout=90.0)
+            succeeded, result_or_error = wait_startup_report(args.pid, result_queue)
         except queue.Empty as error:
             raise TimeoutError("Agent did not connect to the result pipe") from error
         if not succeeded:
@@ -1153,6 +1258,14 @@ def main() -> int:
         if not isinstance(result_or_error, dict):
             raise RuntimeError("Agent returned an invalid result")
         probe_result = result_or_error
+        if probe_result.get("startupReportMissing"):
+            return fail("component_incomplete", output, pid=args.pid, checks=probe_result)
+        if probe_result.get("captureHooksInstalled") is False or probe_result.get("windowDispatcherInstalled") is False:
+            fields = ("captureHooksInstalled", "windowDispatcherInstalled", "uiScreenHooksInstalled",
+                      "clientBattleViewContext", "battleProcessor", "clientCommandGenerator")
+            return fail("component_incomplete", output, pid=args.pid,
+                        checks={**{k: probe_result.get(k) is True for k in fields},
+                                "startupErrors": probe_result.get("startupErrors", [])})
         with AgentIpc(args.pid) as ipc:
             agent_status = ipc.wait_until_ready()
         emit(
@@ -1160,7 +1273,7 @@ def main() -> int:
                 "ok": True,
                 "pid": args.pid,
                 "target": str(target_file),
-                "reloadUnload": reload_result,
+                "reloadUnload": None,
                 "load": load_result,
                 "agentStatus": agent_status,
                 "probe": probe_result,

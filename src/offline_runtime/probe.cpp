@@ -46,6 +46,7 @@
 #include "forecast_battle.hpp"
 #include "chimera_forecast.hpp"
 #include "hero_data.hpp"
+#include "static_sections.hpp"
 #include "crash_observation.hpp"
 
 namespace fs = std::filesystem;
@@ -203,7 +204,8 @@ int worker(const fs::path& report, DWORD launcher_pid, const std::wstring& mode,
     if (parent.value || parent_error != ERROR_ACCESS_DENIED) return 23;
     const bool chimera = mode == L"chimera-forecast";
     const bool forecast = mode == L"forecast" || chimera;
-    const bool hero_data = mode == L"hero-data";
+    const bool static_sections = mode == L"static-data";
+    const bool hero_data = mode == L"hero-data" || static_sections;
     if (!forecast && !hero_data && mode != L"json-convert") return 24;
     if (forecast && (!policy_input || !policy_output)) return 34;
     const std::string isolated = "\"appContainer\":true,\"capabilityCount\":0,\"parentMemoryAccessDenied\":true,";
@@ -257,10 +259,12 @@ int worker(const fs::path& report, DWORD launcher_pid, const std::wstring& mode,
                 stage = step;
                 emit(isolated + "\"phase\":\"static_data_loading\",\"stage\":\"" + step + "\"");
             });
-            const auto result = export_hero_data(model, static_data, parameter, [&](const char* step) {
+            auto exporting = [&](const char* step) {
                 stage = step;
                 emit(isolated + "\"phase\":\"hero_data_exporting\",\"stage\":\"" + step + "\"");
-            });
+            };
+            const auto result = static_sections ? export_static_sections(model, static_data, parameter, exporting)
+                                                : export_hero_data(model, static_data, parameter, exporting);
             emit(isolated + "\"phase\":\"hero_data_exported\"," + result);
             return 0;
         }
@@ -356,12 +360,18 @@ int launch(const std::wstring& mode, const fs::path& input_argument, const std::
            bool await_input, bool prepare_fork) {
     const bool chimera = mode == L"chimera-forecast";
     const bool forecast = mode == L"forecast" || chimera;
-    const bool hero_data = mode == L"hero-data";
+    const bool static_sections = mode == L"static-data";
+    const bool hero_data = mode == L"hero-data" || static_sections;
     if (!forecast && !hero_data && mode != L"json-convert") return 2;
     // Only a policy-driven battle can wait for its input on the policy channel.
     if (await_input && !forecast) return 2;
     if (prepare_fork && !(await_input && chimera)) return 2;
-    if (hero_data) {
+    if (static_sections) {
+        for (const wchar_t c : parameter)
+            if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') ||
+                  c == L',' || c == L'_' || c == L':' || c == L'/' || c == L'-' || c == L'.' || c == L'?' || c == L'='))
+                throw std::runtime_error("Static data list has an unexpected character");
+    } else if (hero_data) {
         for (const wchar_t c : parameter)
             if (!(c == L',' || (c >= L'0' && c <= L'9')) && parameter != L"all")
                 throw std::runtime_error("Hero list must be 'all' or comma-separated ids");

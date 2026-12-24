@@ -97,7 +97,19 @@ def _runtime_project_root() -> Path:
 PROJECT_ROOT = _runtime_project_root()
 BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", PROJECT_ROOT)).resolve()
 os.environ.setdefault("CHIMERA_PROJECT_ROOT", str(PROJECT_ROOT))
-os.environ.setdefault("CHIMERA_RESOURCE_ROOT", str(BUNDLE_ROOT))
+
+
+def resource_root_environment(frozen: bool, bundle_root: Path, environment: dict[str, str]) -> None:
+    """A packaged exe always reads its own files. An inherited CHIMERA_RESOURCE_ROOT can only be
+    another instance's extraction folder: 1.1.6 restarts the updated exe with its own environment,
+    and that folder is deleted once 1.1.6 exits (the new version then found no agent and crashed)."""
+    if frozen:
+        environment["CHIMERA_RESOURCE_ROOT"] = str(bundle_root)
+    else:
+        environment.setdefault("CHIMERA_RESOURCE_ROOT", str(bundle_root))
+
+
+resource_root_environment(bool(getattr(sys, "frozen", False)), BUNDLE_ROOT, os.environ)
 TOOLS_DIR = PROJECT_ROOT / "tools"
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
@@ -105,7 +117,7 @@ VENDORED_PYTHON = PROJECT_ROOT / "third_party" / "python"
 if VENDORED_PYTHON.is_dir() and str(VENDORED_PYTHON) not in sys.path:
     sys.path.insert(0, str(VENDORED_PYTHON))
 
-from controller_manager import ControllerManager
+from controller_manager import ControllerHub
 from strategy_storage import atomic_write_json, write_strategy_store, storage_health, recover_strategy_store, restore_strategy_value, revision
 from catalog_stream import static_entity, merge_skill_catalog
 from hydra_state import hydra_devouring_head_ids
@@ -125,17 +137,37 @@ from team_setups import (STRATEGY_TEAM_ROOT, TEAM_SIZE, StrategyTeamStore, TeamS
 from simulation_base import CurrentStages, account_team_level, base_notes  # noqa: E402
 from simulation_rules import with_default_rules  # noqa: E402
 from app_update import AppUpdater, open_in_browser, wait_for_process  # noqa: E402
+import diagnostics_bundle  # noqa: E402
 from team_setups import CAPTURE_ROOTS as TEAM_CAPTURE_ROOTS  # noqa: E402
 from strategy_simulation_package import (capture_row, materialize_opening, package_status,  # noqa: E402
                                          pack_opening, sanitize_package, select_opening,
                                          valid_account_bonuses)
+import daily_arena  # noqa: E402
+import daily_ui  # noqa: E402
+import daily_resources  # noqa: E402
+import daily_battles  # noqa: E402
+import daily_crypts  # noqa: E402
+import daily_fortress  # noqa: E402
+import daily_modes  # noqa: E402
+import daily_quests  # noqa: E402
+import daily_rerun  # noqa: E402
+import daily_resume
+import daily_rules  # noqa: E402
+import net_guard  # noqa: E402
+from game_area import GameAreas
+import daily_tower  # noqa: E402
+import tournaments  # noqa: E402
+import score_run
+import plarium_launcher
+import reward_names  # noqa: E402
+from inject_probe import REQUEST_CLAIM_QUESTS, REQUEST_QUESTS, REQUEST_GLOBAL_EVENTS  # noqa: E402
 from inject_probe import (REQUEST_BONUSES_BY_TYPE, REQUEST_HYDRA, REQUEST_ROSTER,  # noqa: E402
                           REQUEST_SKILL_TYPES, REQUEST_TEAM_DATA, request_account_bonuses)
 from boss_skills import BossSkillCatalog, enemy_skill_ids, listed_skills  # noqa: E402
 from account_stores import AccountStores, StrategyAccount  # noqa: E402
 from team_preview import (TeamSnapshotStore, decode_preview, display_preview, portable_snapshot,  # noqa: E402
                           public_preview, sanitize_reference_team)
-from agent_ipc import AgentIpc, read_agent_status  # noqa: E402
+from agent_ipc import AGENT_STATE_READY, AGENT_STATE_FAILED, AgentIpc, read_agent_status  # noqa: E402
 from boss_modes import (  # noqa: E402
     HYDRA_HEAD_TYPE_IDS,
     HYDRA_RESERVED_HEAD_TYPE_IDS,
@@ -188,6 +220,8 @@ from chimera_icons import (  # noqa: E402
 from named_mutex import NamedMutex  # noqa: E402
 from raid_processes import (  # noqa: E402
     attach_windows,
+    focus_game,
+    process_started,
     raid_executable_problem,
     raid_processes,
 )
@@ -308,10 +342,6 @@ def is_transform_skill(hero: dict[str, Any], skill: dict[str, Any]) -> bool:
     return slot >= 4 and any(marker in text for marker in markers)
 
 
-# The Chimera's forms in the live status (catalog names).
-CHIMERA_FORM_NAMES = {"Ultimate": "chimera.formName.0", "Ram": "chimera.formName.1", "Lion": "chimera.formName.2", "Snake": "chimera.formName.3"}
-
-
 def dialog_locale() -> str:
     """The language of Windows dialogs shown outside the window: the window's saved language, else Windows'."""
     saved = read_json(UI_PREFERENCES, {})
@@ -387,7 +417,9 @@ def normalized_strategy(
     # Replaced by the opening whole-battle forecast in 1.0.6.
     objectives.pop("earlyRetryConditions", None)
     objectives.pop("minimumCompetitionPoints", None)
-    for key in ("minimumDamage", "maxRegroupRetries"):
+    # Removed in 1.1.7: regroups are no longer capped.
+    objectives.pop("maxRegroupRetries", None)
+    for key in ("minimumDamage",):
         raw = objectives.get(key, 0)
         if not isinstance(raw, (int, float)) or isinstance(raw, bool) or raw < 0:
             raise ValueError(ui_text("web.notNegative", key=key))
@@ -485,8 +517,14 @@ class TeamDataReadRejected(TeamSetupError):
 
 
 class ChimeraService:
+    # Daily runs and the network guard already read the open views on each client.
+    game_areas = GameAreas(max_age=net_guard.PASS_SECONDS * 1.5)
+
     def __init__(self) -> None:
         self.stopping = threading.Event()
+        self.score_jobs = {}
+        self.launch_watch_until = 0.0
+        self.account_queue = plarium_launcher.AccountQueue(PROJECT_ROOT / "config", self.known_accounts, desktop_lifecycle_log)
         self.lock = threading.RLock()
         self.visual_preload_lock = threading.RLock()
         self.visual_preload_global_started = False
@@ -494,7 +532,8 @@ class ChimeraService:
         self.client_lock = threading.RLock()
         self.first_client = threading.Event()
         self.active_clients = 0
-        self.controller = ControllerManager()
+        # One controller per game client: several accounts take over at once (2026-12-09).
+        self.controller = ControllerHub()
         self.simulations = SimulationService()
         self.hydra_simulations = HydraSimulationService()
         # Newer releases on GitHub; the packaged tool installs them in place (app_update).
@@ -531,6 +570,7 @@ class ChimeraService:
         self.catalog_epoch = 0
         self.catalog_session = secrets.token_hex(8)
         self.processes: dict[int, dict[str, Any]] = {}
+        self.account_reads = set()
         self.last_process_refresh = 0.0
         # Raid.exe processes already written to the desktop log (pid, path, verdict).
         self.logged_processes: set[tuple[int, Any, str]] = set()
@@ -735,11 +775,68 @@ class ChimeraService:
 
     def shutdown(self) -> None:
         self.stopping.set()
+        self.account_queue.stop.set()
+        for run in list(self.score_jobs.values()):
+            run.stop.set()
+        with self.DAILY_JOBS_LOCK:
+            jobs = list(self.DAILY_JOBS.values())
+            for job in jobs:
+                job["stop"].set()
+        for job in jobs:
+            if job.get("thread"):
+                job["thread"].join(timeout=1)
         self.controller.shutdown()
+
+    def start_net_guard(self) -> None:
+        """Answers battle results that failed to reach the server on every client while the tool is
+        open (net_guard.py), whoever drives the battles."""
+        from agent_ipc import AGENT_BUILD_ID
+
+        refreshed = [0.0]
+
+        def clients() -> list[tuple[int, str]]:
+            # The client list is refreshed now and then even with the window hidden: a restarted
+            # client gets the agent then, as when the window shows the accounts.
+            period = 9 if time.monotonic() < self.launch_watch_until or self.account_queue.state["running"] else 30
+            if time.monotonic() - refreshed[0] >= period:
+                refreshed[0] = time.monotonic()
+                processes = self.refresh_processes()
+            else:
+                with self.lock:
+                    processes = list(self.processes.values())
+            watched = []
+            for item in processes:
+                pid = int(item["pid"])
+                status = read_agent_status(pid) or {}
+                if status.get("compatible") and status.get("ready") and status.get("buildId") == AGENT_BUILD_ID:
+                    account = item.get("account") if isinstance(item.get("account"), dict) else {}
+                    watched.append((pid, str(account.get("accountName") or "")))
+            return watched
+
+        def ask_for(pid: int):
+            def ask(kind: int, ids: list[int], timeout: float) -> dict[str, Any]:
+                for attempt in range(6):  # a takeover's own process may hold the request slot a moment
+                    try:
+                        return self.agent_request(pid, ids, kind, "team_data", ui_text("web.whatNetCheck"), timeout)
+                    except AgentRequestNotQueued:
+                        if attempt == 5:
+                            raise
+                        time.sleep(0.5)
+                raise AssertionError("unreachable")
+            return ask
+
+        self.net_guard = net_guard.NetGuard(clients, ask_for, self.daily_running, desktop_lifecycle_log)
+        threading.Thread(target=self.net_guard.run, args=(self.stopping,), name="net-guard", daemon=True).start()
+
+    def network_states(self) -> dict[str, dict[str, Any]]:
+        """The network guard's trouble or recent recovery per client, for the status badge."""
+        guard = getattr(self, "net_guard", None)
+        return guard.snapshot() if guard is not None else {}
 
     def update_busy(self) -> str | None:
         """Why an update cannot restart the tool now, or None."""
-        if self.controller.snapshot().get("running"):
+        if (self.controller.any_running() or any(r.snapshot()["running"] for r in getattr(self, "score_jobs", {}).values())
+                or (hasattr(self, "account_queue") and self.account_queue.state["running"])):
             return ui_text("update.busyTakeover")
         for simulations in (self.simulations, self.hydra_simulations):
             job = simulations.status()
@@ -754,6 +851,24 @@ class ChimeraService:
             return {}
         state = updater.snapshot(full)
         return {**state, "busy": self.update_busy()} if full else state
+
+    def diagnostics(self) -> dict[str, Any]:
+        """The diagnostics bundle (diagnostics_bundle.py) as a download for the interface."""
+        import base64
+
+        from agent_ipc import AGENT_BUILD_ID
+
+        games = []
+        for process in self.refresh_processes():
+            try:
+                pid = int(process["pid"])
+                games.append({"pid": pid, "agent": read_agent_status(pid)})
+            except (KeyError, TypeError, ValueError, OSError):
+                continue
+        name, data = diagnostics_bundle.build(PROJECT_ROOT, {
+            "version": APP_VERSION, "agentBuildId": AGENT_BUILD_ID, "frozen": bool(getattr(sys, "frozen", False)),
+            "games": games, "update": self.update_state(full=False)})
+        return {"name": name, "bytes": len(data), "data": base64.b64encode(data).decode("ascii")}
 
     def update_action(self, action: str) -> dict[str, Any]:
         if action == "check":
@@ -1097,7 +1212,7 @@ class ChimeraService:
             return deferred("account_unverified")
         if not isinstance(pid, int) or isinstance(pid, bool):
             return deferred("pid_unavailable")
-        if self.stopping.is_set() or self.controller.snapshot().get("running"):
+        if self.stopping.is_set() or self.controller.running(pid):
             return deferred("controller_busy_or_stopping")
         with self.lock:
             try:
@@ -1230,7 +1345,7 @@ class ChimeraService:
 
     def recover_strategies(self, document: Any = None, boss_mode: str = "chimera") -> None:
         with self.lock:
-            if self.controller.snapshot()["running"]:
+            if self.controller.any_running():
                 raise ValueError(ui_text("web.pauseBeforeRecovery"))
             if document is None:
                 recover_strategy_store(self.store_path())
@@ -1435,10 +1550,77 @@ class ChimeraService:
             write_strategy_store(self.store_path(), updated)
             return self.strategy_bundle(boss_mode, updated)
 
+    _discovery = threading.Lock()
+
     def refresh_processes(self, force: bool = False) -> list[dict[str, Any]]:
-        with self.lock:
-            if not force and self.processes and time.monotonic() - self.last_process_refresh < 4:
-                return list(self.processes.values())
+        # Bootstrap, the account picker and network guard can start together.
+        # Share an overlapping scan even when the picker explicitly requested a refresh.
+        requested = time.monotonic()
+        with self._discovery:
+            with self.lock:
+                if self.last_process_refresh >= requested or (
+                        not force and self.processes and requested - self.last_process_refresh < 4):
+                    return list(self.processes.values())
+            return self._scan_processes()
+
+    def _begin_account_read(self, item):
+        """Only a fresh client needs the long initialization. Never wait for it from HTTP."""
+        pid, started = item["pid"], item.get("started")
+        key = (pid, started)
+        if not started or self.stopping.is_set() or key in self.account_reads:
+            return
+        self.account_reads.add(key)
+
+        def worker():
+            account, error = None, None
+            began = time.monotonic()
+            try:
+                if self.stopping.is_set() or process_started(pid) != started:
+                    return
+                account = identify_account(pid)
+            except Exception as exc:
+                error = str(exc)
+            finally:
+                with self._discovery:
+                    self.account_reads.discard(key)
+                    if self.stopping.is_set() or process_started(pid) != started:
+                        return
+                    with self.lock:
+                        existing = self.processes.get(pid)
+                        if not existing or existing.get("started") != started:
+                            return
+                    result = dict(existing)
+                    result.pop("error", None)
+                    try:
+                        status = read_agent_status(pid)
+                        if status:
+                            self._published_account(result, status)
+                        else:
+                            result["account"] = account
+                            result["error"] = error or ui_text("runtime.initializing")
+                    except (ValueError, OSError) as exc:
+                        result["error"] = str(exc)
+                    result["label"] = process_display(result)
+                    with self.lock:
+                        self.processes[pid] = result
+                    desktop_lifecycle_log(f"account_initialization pid={pid} elapsed={time.monotonic()-began:.1f}s "
+                                          f"identity={bool(result.get('account'))} reason={str(error or result.get('error') or 'ready')[:175]}")
+                self.reload_hero_catalog_if_changed()
+
+        threading.Thread(target=worker, name=f"account-{pid}", daemon=True).start()
+
+    @staticmethod
+    def _published_account(item, status):
+        pid = item["pid"]
+        if not status.get("compatible"):
+            item["error"] = ui_text("runtime.staleAgent")
+            return
+        item["account"] = usable_account_state(pid, latest_account_state(pid))
+        if not status.get("ready"):
+            failed = status.get("readyState") in (AGENT_STATE_READY, AGENT_STATE_FAILED)
+            item["error"] = ui_text("runtime.incomplete") if failed else ui_text("runtime.initializing")
+
+    def _scan_processes(self):
         found = raid_processes()
         attach_windows(found)
         valid: dict[int, dict[str, Any]] = {}
@@ -1455,8 +1637,27 @@ class ChimeraService:
                 continue
             item = dict(raw)
             try:
-                item["account"] = identify_account(int(item["pid"]))
+                before = read_agent_status(item["pid"]) or {}
+                # An enabled Unity window can precede the loaded game by many seconds.
+                # Share the same cold-start gate across bootstrap, manual and guard scans.
+                if not before and "age" in item and (not item.get("windows") or (item["age"] or 0) < 30):
+                    item["error"] = ui_text("runtime.initializing")
+                    item["label"] = process_display(item)
+                    valid[int(item["pid"])] = item
+                    desktop_lifecycle_log(f"account_wait_window pid={item['pid']} age={int(item['age'] or 0)}")
+                    continue
+                if before:
+                    self._published_account(item, before)
+                else:
+                    item["error"] = ui_text("runtime.initializing")
+                    self._begin_account_read(item)
                 account = item.get("account")
+                previous = self.processes.get(item["pid"]) or {}
+                if before and (item.get("error") != previous.get("error") or
+                               bool(account) != bool(previous.get("account"))):
+                    desktop_lifecycle_log(f"account_state pid={item['pid']} build={before.get('buildId')} "
+                                          f"identity={bool(account)} state={before.get('readyState')} "
+                                          f"hooks={before.get('hooksReady')} ready={before.get('ready')}")
                 if isinstance(account, dict):
                     desktop_log(
                         f"[account] PID {item['pid']} -> "
@@ -1469,8 +1670,9 @@ class ChimeraService:
             except Exception as error:
                 # One unreadable client must not hide the others.
                 item["error"] = str(error)
+                desktop_lifecycle_log(f"account_check_failed pid={item['pid']} reason={str(error)[:190]}")
                 try:
-                    item["account"] = latest_account_state(int(item["pid"]))
+                    item["account"] = usable_account_state(item["pid"], latest_account_state(item["pid"]))
                 except Exception:
                     item["account"] = None
                 desktop_log(
@@ -1478,7 +1680,6 @@ class ChimeraService:
                 )
             item["label"] = process_display(item)
             valid[int(item["pid"])] = item
-        self.reload_hero_catalog_if_changed()
         with self.lock:
             self.processes = valid
             self.last_process_refresh = time.monotonic()
@@ -1493,6 +1694,10 @@ class ChimeraService:
             "userId": account.get("userId"),
             "error": item.get("error"),
         }
+
+    def known_accounts(self):
+        with self.lock:
+            return [self.frontend_process(item) for _, item in sorted(self.processes.items())]
 
     @staticmethod
     def preferred_process_pid(
@@ -1813,7 +2018,7 @@ class ChimeraService:
         except (FileNotFoundError, ValueError, OSError) as error:
             return {
                 "bossMode": boss_mode,
-                "statusLabel": ui_text("web.noVerifiedState", spec=spec['label']),
+                "areaLabel": "",
                 "agentReady": False,
                 "modeReady": False,
                 "error": str(error),
@@ -1938,26 +2143,6 @@ class ChimeraService:
         trial_states, completed = self._trial_statuses(state)
         form = chimera.get("currentForm")
         hero = state.get("activeHeroName")
-        if screen == "team_selection" and mode_matches:
-            status = ui_text("web.teamScreen", spec=spec['label'])
-        elif screen == "result":
-            status = ui_text("web.resultScreen")
-        elif state and mode_matches:
-            status = " · ".join(
-                value
-                for value in (
-                    (
-                        ui_text(CHIMERA_FORM_NAMES[str(form)]) if str(form) in CHIMERA_FORM_NAMES else str(form or ui_text("web.unknownForm"))
-                        if boss_mode == "chimera"
-                        else ui_text("web.targetsOnField", bossesCount=len(bosses))
-                    ),
-                    str(hero or ui_text("web.unknownChampion")),
-                    ui_text("web.waitingForAction") if battle.get("waitingForManualCommand") else ui_text("web.battleRunning"),
-                )
-                if value
-            )
-        else:
-            status = ui_text("web.connectedWaiting", spec=spec['label'])
         damage = (
             ledger.get("damage", 0)
             if screen == "result" and ledger.get("bossMode") == boss_mode
@@ -1966,7 +2151,7 @@ class ChimeraService:
         return {
             "bossMode": boss_mode,
             "screen": screen,
-            "statusLabel": status,
+            "areaLabel": self.game_areas.label(pid, header.get("instanceId"), lifecycle, state) if header.get("ready") else "",
             "form": form,
             "activeHeroName": hero,
             "activeHeroTypeId": state.get("activeHeroTypeId"),
@@ -2013,7 +2198,7 @@ class ChimeraService:
                       catalog_revision: str | None = None,
                       log_cursor: str | None = None) -> dict[str, Any]:
         state = self.live_state(pid, boss_mode) if pid is not None else {
-            "bossMode": boss_mode, "statusLabel": ui_text("web.noAccount"), "modeReady": False,
+            "bossMode": boss_mode, "areaLabel": "", "modeReady": False,
         }
         self.warm_hero_catalog(pid)
         health = storage_health(self.store_path())
@@ -2024,8 +2209,11 @@ class ChimeraService:
         sources = self.team_sources(store, boss_mode, pid)
         return {
             "pid": pid, "bossMode": boss_mode,
+            **({"processes": self.known_accounts()} if hasattr(self, "processes") else {}),
             "state": state,
-            "controller": self.controller.snapshot(boss_mode, after=log_cursor),
+            "controller": self.controller.snapshot(pid, boss_mode, after=log_cursor),
+            "activities": self.activities(),
+            "network": self.network_states(),
             "strategyProfiles": strategy_profiles_for_mode(store, boss_mode),
             "strategyAccount": self.strategy_account().public(),
             "storageHealth": health,
@@ -2065,7 +2253,7 @@ class ChimeraService:
                 return
             if time.monotonic() - refreshes.get(key, float("-inf")) < 10:
                 return
-            if self.controller.snapshot().get("running"):
+            if self.controller.running(pid):
                 return
             refreshes[key] = time.monotonic()
             self.package_workers.add(key)
@@ -2101,7 +2289,7 @@ class ChimeraService:
                     current = usable_account_state(pid, latest_account_state(pid))
                     if not isinstance(current, dict) or str(current.get("userId")) != account.key:
                         return
-                if self.controller.snapshot().get("running"):
+                if self.controller.running(pid):
                     return
                 with self.lock:
                     latest = self.strategy_store()
@@ -2216,12 +2404,29 @@ class ChimeraService:
             sources["author"]["matches"] = ordered_team_matches(sources["author"]["heroTypeIds"], team.get("heroTypeIds"))
         return sources
 
+    # One request at a time per client: the agent has one request slot and writes every answer to the
+    # same place, so a second thread's request (the network guard, a daily run, a team read) could
+    # replace an answer before its asker read it.
+    AGENT_REQUEST_LOCKS: dict[int, threading.RLock] = {}
+    AGENT_REQUEST_LOCKS_LOCK = threading.Lock()
+
+    @classmethod
+    def agent_request_lock(cls, pid: int) -> threading.RLock:
+        with cls.AGENT_REQUEST_LOCKS_LOCK:
+            return cls.AGENT_REQUEST_LOCKS.setdefault(pid, threading.RLock())
+
     @staticmethod
     def agent_request(pid: Any, ids: list[int], kind: int, slot: str, what: str,
                       timeout: float = 5.0) -> dict[str, Any]:
         """Ask the game (read only) for account data and wait for the answer with its nonce."""
         if not isinstance(pid, int) or isinstance(pid, bool):
             raise TeamSetupError(ui_text("web.needGame", what=what))
+        with ChimeraService.agent_request_lock(pid):
+            return ChimeraService._agent_request(pid, ids, kind, slot, what, timeout)
+
+    @staticmethod
+    def _agent_request(pid: int, ids: list[int], kind: int, slot: str, what: str,
+                       timeout: float) -> dict[str, Any]:
         nonce = secrets.randbits(62) + 1
         try:
             queued = request_account_bonuses(pid, [int(value) for value in ids], nonce, kind=kind)
@@ -2238,6 +2443,9 @@ class ChimeraService:
             try:
                 with AgentIpc(pid) as ipc:
                     raw = ipc.read_json(slot)
+                    if (kind == daily_ui.REQUEST_UI_PROBE and ids == [daily_ui.VIEW_LIST]
+                            and isinstance(raw, dict) and raw.get("nonce") == nonce):
+                        ChimeraService.game_areas.observe(pid, ipc.header()["instanceId"], raw)
             except (FileNotFoundError, ValueError, OSError):
                 raw = None
             if isinstance(raw, dict) and raw.get("nonce") == nonce:
@@ -2284,6 +2492,500 @@ class ChimeraService:
     def roster(cls, pid: Any) -> list[dict[str, Any]]:
         """The current account's champions, for choosing a strategy group's team (read only)."""
         return decode_roster(cls.agent_request(pid, [1], REQUEST_ROSTER, "team_data", ui_text("web.whatRoster"), 10.0))
+
+    QUEST_CATALOG = daily_quests.QuestCatalog()
+
+    @classmethod
+    def tournament_board(cls, pid: int | None, user_id: int | None, *, names=True) -> dict[str, Any]:
+        # A client may have switched accounts while the view was opening.
+        if not pid or not user_id or (latest_account_state(pid) or {}).get("userId") != user_id:
+            raise TeamSetupError(ui_text("web.needAccountIdentity"))
+        raw = cls.agent_request(pid, [2], REQUEST_GLOBAL_EVENTS, "team_data", ui_text("tournament.title"), 6.0)
+        if raw.get("userId") != user_id or (latest_account_state(pid) or {}).get("userId") != user_id:
+            raise TeamSetupError(ui_text("tournament.failed"))
+        try:
+            board = tournaments.decode(raw)
+        except ValueError as error:
+            raise TeamSetupError(ui_text("tournament.failed")) from error
+        if not names:
+            return board
+        try:
+            reward_names.apply(board, pid)
+        except Exception as error:
+            desktop_lifecycle_log(f"reward_names_unavailable {type(error).__name__}: {error}")
+        return board
+
+    def score_active(self, pid):
+        run = getattr(self, "score_jobs", {}).get(pid)
+        return bool(run and run.snapshot()["running"])
+
+    def score_action(self, body):
+        pid, user = body.get("pid"), body.get("user")
+        if type(pid) is not int or type(user) is not int or user <= 0 or pid <= 0:
+            raise ValueError(ui_text("web.needAccountIdentity"))
+        with self.lock:
+            run = self.score_jobs.get(pid)
+            action = body.get("action")
+            if action in ("status", "stop"):
+                if not run or user != run.user:
+                    return {"running": False}
+                if action == "stop":
+                    run.stop.set()
+                return run.snapshot()
+            if action != "start" or self.stopping.is_set():
+                raise ValueError(ui_text("score.invalid"))
+            if self.controller.running(pid) or self.daily_running(pid) or self.score_active(pid):
+                raise RuntimeError(ui_text("score.busy"))
+            instance = (read_agent_status(pid) or {}).get("instanceId")
+
+            def verify():
+                if (not instance or (read_agent_status(pid) or {}).get("instanceId") != instance
+                        or (latest_account_state(pid) or {}).get("userId") != user):
+                    raise score_run.Halt("changed")
+
+            def request(kind, ids, timeout):
+                with self.agent_request_lock(pid):
+                    verify()
+                    run.check()
+                    return self.agent_request(pid, ids, kind, "team_data", ui_text("tournament.title"), timeout)
+
+            def board():
+                verify()
+                return self.tournament_board(pid, user, names=False)
+
+            try:
+                verify()
+                run = score_run.Run(body, request, board, lambda text: desktop_lifecycle_log(f"[pid {pid}] {text}"))
+            except score_run.Halt as error:
+                raise ValueError(ui_text("score.invalid")) from error
+            self.score_jobs[pid] = run
+            threading.Thread(target=run.run, name=f"score-{pid}", daemon=True).start()
+            return run.snapshot()
+
+    @classmethod
+    def quest_names(cls, pid: Any) -> dict[int, str]:
+        """Quest names from the game's texts (and the stage names the battles show)."""
+        from hydra_forecast_live import ensure_runtime_bundle, game_build_directory, newest_static_data, probe_source
+
+        try:
+            static = newest_static_data()
+            bundle = ensure_runtime_bundle(probe_source(), game_build_directory(int(pid)), static)
+            return cls.QUEST_CATALOG.load(bundle, static.name)
+        except Exception as error:  # Names are a convenience: the ids still show.
+            desktop_lifecycle_log(f"quest_names_unavailable {type(error).__name__}: {error}")
+            return {}
+
+    @classmethod
+    def daily_quests(cls, pid: Any, names: dict[int, str] | None = None) -> dict[str, Any]:
+        """Today's daily and advanced quests of the account (read only), named from the game's texts."""
+        raw = cls.agent_request(pid, [1], REQUEST_QUESTS, "team_data", ui_text("web.whatQuests"), 10.0)
+        board = daily_quests.decode(raw, cls.quest_names(pid) if names is None else names)
+        board["readAt"] = time.strftime("%H:%M:%S")
+        return board
+
+    @staticmethod
+    def daily_rules_path(pid: Any = None) -> Path:
+        """The rules of the account in this game client (each account its own, 2026-12-09); the
+        shared file before an account has its own, and without a known account."""
+        shared = PROJECT_ROOT / "config" / "daily-rules.json"
+        account = usable_account_state(pid, latest_account_state(pid)) if isinstance(pid, int) and not isinstance(pid, bool) else None
+        user_id = account.get("userId") if isinstance(account, dict) else None
+        if not isinstance(user_id, int) or isinstance(user_id, bool):
+            return shared
+        return PROJECT_ROOT / "config" / "accounts" / str(user_id) / "daily-rules.json"
+
+    @classmethod
+    def load_daily_rules(cls, pid: Any = None) -> dict[str, Any]:
+        path = cls.daily_rules_path(pid)
+        shared = PROJECT_ROOT / "config" / "daily-rules.json"
+        return daily_rules.load(path if path.exists() or path == shared else shared)
+
+    @classmethod
+    def daily_rules(cls, pid: Any = None) -> dict[str, Any]:
+        """The daily board's rules the user set in the tool for this client's account, or the defaults,
+        with the Doom Tower bosses the boss rule offers (named from the game's texts)."""
+        if isinstance(pid, int) and not isinstance(pid, bool) and not cls.QUEST_CATALOG.tower_bosses:
+            cls.quest_names(pid)  # the game's texts, read once per static data
+        names = cls.QUEST_CATALOG.tower_bosses
+        return {"rules": cls.load_daily_rules(pid),
+                "towerBosses": [{"id": boss, "name": names.get(boss) or ""} for boss in daily_rules.TOWER_BOSSES]}
+
+    @classmethod
+    def save_daily_rules(cls, raw: Any, pid: Any = None) -> dict[str, Any]:
+        path = cls.daily_rules_path(pid)
+        rules = daily_rules.save(path, raw)
+        desktop_lifecycle_log(f"daily_rules_saved pid={pid} file={path.parent.name}/{path.name} "
+                              + json.dumps(rules, ensure_ascii=False, separators=(",", ":")))
+        return {"rules": rules}
+
+    # The daily board's Start, one background run per game client: claim, battles, arena, claim again.
+    DAILY_JOBS: dict[int, dict[str, Any]] = {}
+    DAILY_JOBS_LOCK = threading.Lock()
+
+    @classmethod
+    def daily_job_view(cls, job: dict[str, Any] | None) -> dict[str, Any]:
+        if job is None:
+            return {"running": False, "steps": []}
+        with cls.DAILY_JOBS_LOCK:
+            return {"running": job["running"], "stopping": job["running"] and job["stop"].is_set(), "steps": copy.deepcopy(job["steps"]),
+                    **({"board": job["board"]} if job.get("board") else {}),
+                    **({"error": job["error"]} if job.get("error") else {})}
+
+    @classmethod
+    def daily_progress(cls, pid):
+        identity = usable_account_state(pid, latest_account_state(pid))
+        if not identity:
+            raise TeamSetupError(ui_text("web.needAccountIdentity"))
+        user = identity["userId"]
+        return daily_resume.Progress(PROJECT_ROOT / "config" / "accounts" / str(user) / "daily-resume.json", user)
+
+    @classmethod
+    def run_daily(cls, pid: Any, restart: bool = False) -> dict[str, Any]:
+        """Starts the daily board's Start (or returns the run already going)."""
+        if not isinstance(pid, int) or isinstance(pid, bool):
+            raise TeamSetupError(ui_text("web.needGame", what=ui_text("web.whatQuests")))
+        progress = cls.daily_progress(pid)
+        with cls.DAILY_JOBS_LOCK:
+            job = cls.DAILY_JOBS.get(pid)
+            if any(other != pid and active["running"] and active["progress"].user == progress.user
+                   for other, active in cls.DAILY_JOBS.items()):
+                raise RuntimeError(ui_text("web.dailyRunning"))
+            if job is None or not job["running"]:
+                if restart:
+                    progress.finish()
+                else:
+                    progress.load()
+                job = {"running": True, "steps": progress.steps, "progress": progress, "board": None, "error": None, "stop": threading.Event()}
+                cls.DAILY_JOBS[pid] = job
+                job["thread"] = threading.Thread(target=cls.daily_work, args=(pid, job), name="daily-run", daemon=True)
+                job["thread"].start()
+        return cls.daily_job_view(job)
+
+    @classmethod
+    def daily_job(cls, pid: Any) -> dict[str, Any]:
+        with cls.DAILY_JOBS_LOCK:
+            job = cls.DAILY_JOBS.get(pid) if isinstance(pid, int) else None
+        view = cls.daily_job_view(job)
+        if not view["running"] and type(pid) is int:
+            try:
+                progress = cls.daily_progress(pid)
+                if job and job["progress"].user != progress.user:
+                    view = cls.daily_job_view(None)
+                if progress.load():
+                    view.update(resumable=True, steps=progress.steps)
+            except TeamSetupError:
+                return cls.daily_job_view(None)
+        return view
+
+    @classmethod
+    def return_daily(cls, pid, user):
+        if type(pid) is not int or type(user) is not int or (latest_account_state(pid) or {}).get("userId") != user:
+            raise TeamSetupError(ui_text("web.needAccountIdentity"))
+        with cls.DAILY_JOBS_LOCK:
+            job = cls.DAILY_JOBS.get(pid)
+            if job and job["running"] and job["progress"].user == user and not job["stop"].is_set() and job.get("away"):
+                job["return_requested"] = True
+        return cls.daily_job_view(job)
+
+    @classmethod
+    def stop_daily(cls, pid: Any) -> dict[str, Any]:
+        """No new battle starts after this; the game finishes the battles it is running."""
+        with cls.DAILY_JOBS_LOCK:
+            job = cls.DAILY_JOBS.get(pid) if isinstance(pid, int) else None
+        if job is not None and job["running"]:
+            job["stop"].set()
+            desktop_lifecycle_log(f"daily_stop pid={pid}")
+        return cls.daily_job(pid)
+
+    @classmethod
+    def daily_claim(cls, pid: int, phase: str, *, sleep=time.sleep, check=lambda: None) -> dict[str, Any]:
+        with cls.agent_request_lock(pid):
+            check()
+            answer = cls.agent_request(pid, [1], REQUEST_CLAIM_QUESTS, "team_data", ui_text("web.whatQuestClaim"), 10.0)
+        claimed = [value for value in answer.get("questIds") or [] if isinstance(value, int)]
+        # Advanced quests as the agent saw them: [prototype, state, prize given, claimable].
+        advanced = [entry for entry in answer.get("advanced") or [] if isinstance(entry, list)]
+        desktop_lifecycle_log(f"daily_claim pid={pid} phase={phase} status={answer.get('status')} quests={claimed} "
+                              f"reason={answer.get('reason')} advanced={advanced}")
+        if answer.get("status") == "submitted":
+            sleep(2.5)  # the server answers the claim; the board then shows it
+        # The quests claimed (the board's quest ids): the run list shows each claim on its quest's line.
+        return {"step": "claim", "phase": phase, "status": answer.get("status"), "count": len(claimed),
+                "questIds": claimed, **({"reason": answer["reason"]} if answer.get("reason") else {})}
+
+    @classmethod
+    def daily_work(cls, pid: int, job: dict[str, Any]) -> None:
+        progress = job["progress"]
+        stop = job["stop"]
+
+        def check():
+            if stop.is_set():
+                raise daily_ui.UiStop("stopped")
+            if (latest_account_state(pid) or {}).get("userId") != progress.user or daily_resume.day() != progress.day:
+                stop.set()
+                raise daily_ui.UiStop("account_changed")
+
+        def sleep(seconds):
+            if stop.wait(seconds):
+                raise daily_ui.UiStop("stopped")
+
+        def collect(phase):
+            check()
+            return cls.daily_claim(pid, phase, sleep=sleep, check=check)
+
+        def put(step: dict[str, Any]) -> None:
+            if step.get("step") == "rerun" and step.get("status") == "waiting":
+                progress.done.clear()
+                for name in ("classic", "tag", "forest", "battle"):
+                    progress.losses[name].clear()
+                progress.round = step["round"]
+                progress.save()
+            key = (step.get("step"), step.get("phase"), step.get("questId"))
+            with cls.DAILY_JOBS_LOCK:
+                if step.get("step") in ("crypts", "tower", "towerClimb", "ironTwins"):
+                    job["away"] = step.get("away") is True and step.get("status") == "running"
+                    if not job["away"]:
+                        job.pop("return_requested", None)
+                for index, existing in enumerate(job["steps"]):
+                    if (existing.get("step"), existing.get("phase"), existing.get("questId")) == key:
+                        # A later pass that found nothing left to do keeps the line of what was done.
+                        if existing.get("status") in ("done", "submitted") and step.get("status") in ("skipped", "nothing"):
+                            break
+                        job["steps"][index] = step
+                        break
+                else:
+                    job["steps"].append(step)
+
+        def ask(kind: int, ids: list[int], timeout: float) -> dict[str, Any]:
+            for attempt in range(6):  # another read of this tool may hold the agent's request slot a moment
+                try:
+                    with cls.agent_request_lock(pid):
+                        check()
+                        return cls.agent_request(pid, ids, kind, "team_data", ui_text("web.whatDailyBattle"), timeout)
+                except AgentRequestNotQueued:
+                    if attempt == 5:
+                        raise
+                    time.sleep(0.5)
+            raise AssertionError("unreachable")
+
+        names: dict[int, str] = {}
+
+        def read_board() -> dict[str, Any]:
+            board = daily_quests.decode(ask(REQUEST_QUESTS, [1], 10.0), names)
+            board["readAt"] = time.strftime("%H:%M:%S")
+            with cls.DAILY_JOBS_LOCK:
+                job["board"] = board
+            return board
+
+        def log(line: str, error: Exception | None = None) -> None:
+            """The run's log lines, each with its client: several accounts may run at once."""
+            desktop_lifecycle_log(f"[pid {pid}] {line}", error)
+
+        def enabled(prototype: int) -> bool:  # the boxes on the board, as they are now
+            return daily_rules.quest_on(cls.load_daily_rules(pid), prototype)
+
+        def claim_after(step: dict[str, Any]) -> bool:
+            """A finished quest's reward before the next quest: it may pay for the next one
+            (energy, shards, silver; the user's rule of 2026-12-09)."""
+            for attempt in range(3):  # the server may mark the quest completed a moment later
+                claim = collect("after")
+                if claim.get("status") != "nothing" or attempt == 2:
+                    break
+                sleep(2.0)
+            if claim.get("status") != "submitted":
+                return False
+            put({**claim, "questId": step.get("questId")})
+            return True
+
+        # Lost climbs by floor and lost crypt runs by stage, over every pass: the rules' limits count
+        # each loss once, whatever pass it was in.
+        carried = progress.losses
+
+        def completed(name):
+            check()
+            progress.done.add(name)
+            progress.save()
+
+        def phase(name, action):
+            check()
+            if name in progress.done:
+                return []
+            log(f"daily_phase name={name} round={progress.round} resumed={progress.resumed}")
+            results = action()
+            completed(name)
+            return results
+
+        def return_requested():
+            with cls.DAILY_JOBS_LOCK:
+                return job.pop("return_requested", False)
+
+        def one_pass() -> list[dict[str, Any]]:
+            """The whole run once; quests already done are passed over."""
+            check()
+            names.update(cls.quest_names(pid))
+            nav = daily_ui.Navigator(ask, log=log, stopped=stop.is_set, sleep=sleep)
+            nav.resume_background = return_requested
+            if progress.resumed:
+                # A player can stop while the game is still fighting. Let it settle
+                # before deciding which quests remain and moving through any screens.
+                nav.state()
+            board = read_board()
+            progress.align(board)
+            if progress.resumed:
+                daily_modes.recover_screen(nav)
+            if "first" not in progress.done or any(row.get("status") == "claimable"
+                    for section in ("daily", "advanced") for row in board.get(section, [])):
+                first = collect("first")
+                put(first)
+                completed("first")
+                if first.get("status") == "submitted":
+                    board = read_board()
+
+            # Quests that spend no energy first (arena tokens, shards and silver, crypt keys): their
+            # rewards may bring the energy the campaign and dungeon battles spend. When Doom Tower is
+            # played today the arena waits for it: its battles run in the background meanwhile (the
+            # user's wish, 2026-12-12).
+            arena = daily_arena.DailyArena(ask, read_board, cls.load_daily_rules(pid), report=put,
+                                           log=log, stopped=stop.is_set, sleep=sleep, nav=nav,
+                                           enabled=enabled, on_done=claim_after)
+            tower = daily_tower.DailyTower(ask, read_board, cls.load_daily_rules(pid), nav=nav, report=put,
+                                           log=log, stopped=stop.is_set, sleep=sleep,
+                                           enabled=enabled, on_done=claim_after,
+                                           difficulty_name=lambda value: cls.QUEST_CATALOG.difficulties.get(value, ""))
+            # Gold keys first (they refill each day; the user's wish of 2026-12-12: spent early), the
+            # climb in the background with the arena played meanwhile.
+            climb = daily_tower.DailyClimb(cls.load_daily_rules(pid), nav=nav, report=put,
+                                           log=log, stopped=stop.is_set, sleep=sleep,
+                                           difficulty_name=lambda value: cls.QUEST_CATALOG.difficulties.get(value, ""))
+            # Every crypt key of the day (the user's wish of 2026-12-14), in the background too: the game
+            # runs one background run at a time, so the crypts start when the climb is over.
+            crypts = daily_crypts.DailyCrypts(ask, read_board, cls.load_daily_rules(pid), nav=nav, report=put,
+                                              log=log, stopped=stop.is_set, sleep=sleep, enabled=enabled,
+                                              on_done=claim_after, stage_name=cls.QUEST_CATALOG.stage_name)
+            # Every fortress key of the day at the Iron Twins (the user's wish of 2026-12-17), in the
+            # background slot before the crypts (a few keys, a short run).
+            fortress = daily_fortress.DailyFortress(ask, read_board, cls.load_daily_rules(pid), nav=nav,
+                                                    report=put, log=log, stopped=stop.is_set, sleep=sleep,
+                                                    on_done=claim_after, stage_name=cls.QUEST_CATALOG.stage_name)
+            climb.failures, crypts.lost, fortress.lost = carried["climb"], carried["crypts"], carried["fortress"]
+            tower.losses = carried["tower"]
+            arena.attempts = {daily_arena.CLASSIC: carried["classic"], daily_arena.TAG: carried["tag"]}
+            tower.left = {d for d, count in tower.losses.items() if count > int(tower.rule.get("retries") or 0)}
+            background = [fortress, crypts]  # the game runs one background run at a time, in this order
+
+            def background_start() -> list[dict[str, Any]]:
+                """The next background run not started yet in this pass, while the slot is free."""
+                started: list[dict[str, Any]] = []
+                for name, work in zip(("fortress", "crypts"), background):
+                    check()
+                    if name in progress.done:
+                        continue
+                    if work.running():
+                        return started
+                    if work.step is None:
+                        started += work.start()
+                        if work.running():
+                            return started
+                        completed(name)
+                return started
+
+            def background_next() -> list[dict[str, Any]]:
+                """The fortress's run waited out (short), so the crypts' longer runs overlap what follows."""
+                done = phase("fortress", fortress.finish) if fortress.running() else []
+                return done + background_start()
+
+            def play_arena(current):
+                return (phase("classic", lambda: arena.run(current, only=daily_arena.CLASSIC))
+                        + phase("tag", lambda: arena.run(current, only=daily_arena.TAG)))
+
+            results = climb.start() if "climb" not in progress.done else []
+            climbing = any(step.get("status") == "running" for step in results)
+            if not climbing:
+                if "climb" not in progress.done:
+                    completed("climb")
+                results += background_start()
+            tower_today = tower.wanted(board)
+            arena_played = climbing or any(work.running() for work in background) or not tower_today
+            if arena_played:
+                results += play_arena(board)
+            # Cursed City and the Grim Forest: foreground battles the game allows while a background
+            # run goes on (the user, 2026-12-15), played meanwhile like the arena.
+            modes = daily_modes.DailyModes(ask, read_board, cls.load_daily_rules(pid), nav=nav, report=put,
+                                           log=log, stopped=stop.is_set, enabled=enabled,
+                                           on_done=claim_after)
+            modes.city_lost = carried["city"]
+            modes.forest_lost = carried["forest"]
+            results += phase("city", lambda: modes.run(read_board(), only=daily_modes.CURSED_CITY))
+            results += phase("forest", lambda: modes.run(read_board(), only=daily_modes.GRIM_FOREST))
+            if climbing:
+                results += phase("climb", climb.finish)
+                results += background_start()
+            results += background_next()
+            # The resource quests start no battle: played while a background run goes on (the user's
+            # wishes, 2026-12-13/14), the run waited out after them.
+            resources = daily_resources.DailyResources(ask, read_board, cls.load_daily_rules(pid),
+                                                       nav=nav, report=put, log=log,
+                                                       stopped=stop.is_set, sleep=sleep, enabled=enabled,
+                                                       on_done=claim_after)
+            results += phase("resources", lambda: resources.run(read_board()))
+            results += background_next()
+            if crypts.running():
+                results += phase("crypts", crypts.finish)
+            if any(s.get("step") == "crypts" and s.get("reason") in ("background_busy", "other_stage", "run_timeout")
+                   for s in results):
+                # Do not enter the same occupied slot from the ordinary battle or tower phase.
+                log("daily_background_defer after=crypts")
+                return results
+            battles = daily_battles.DailyBattles(ask, read_board, report=put, log=log,
+                                                 stopped=stop.is_set, sleep=sleep, stage_name=cls.QUEST_CATALOG.stage_name,
+                                                 nav=nav, enabled=enabled, rules=cls.load_daily_rules(pid),
+                                                 on_done=claim_after)
+            battles.misses = carried["battle"]
+            results += phase("battles", lambda: battles.run(read_board()))
+            if any(s.get("step") == "battle" and s.get("reason") == "background_busy" for s in results):
+                log("daily_background_defer after=battles")
+                return results
+            if tower_today and "silver" not in progress.done:
+                # After the other battle quests (their rewards may bring silver keys), every key of the
+                # day in the background, the arena played while it runs.
+                results += tower.start(read_board())
+                if not arena_played:
+                    results += play_arena(read_board())
+                results += phase("silver", tower.finish)
+            elif not arena_played:
+                results += play_arena(read_board())
+            if any(step.get("status") == "done" for step in results):
+                last = collect("last")
+                if last.get("status") != "nothing":  # most rewards were claimed after their quests
+                    put(last)
+            read_board()
+            return results
+
+        def note_error(error: str | None) -> None:
+            with cls.DAILY_JOBS_LOCK:
+                job["error"] = error
+
+        desktop_lifecycle_log(f"daily_run_start pid={pid}")
+        try:
+            # Quests cut short by the screens, the network, energy or a busy background slot: the whole
+            # run again after a wait (the user's wish, 2026-12-15).
+            daily_rerun.run(one_pass, lambda: cls.load_daily_rules(pid)["rerun"], stop, put, log,
+                            on_error=note_error, initial_round=progress.round)
+        except Exception as error:  # the run ends; the board says what was done
+            log(f"daily_run_failed {type(error).__name__}: {error}")
+            note_error(str(error))
+        finally:
+            try:
+                if stop.is_set():
+                    progress.save()
+                    log(f"daily_paused completed={sorted(progress.done)}")
+                elif not job.get("error"):
+                    progress.finish()
+            except OSError as error:
+                note_error(str(error))
+            with cls.DAILY_JOBS_LOCK:
+                job["running"] = False
+            desktop_lifecycle_log(f"daily_run_end pid={pid}")
 
     @classmethod
     def team_data(cls, pid: Any, hero_ids: list[int], boss_mode: str, timeout: float = 5.0) -> dict[str, Any]:
@@ -2499,7 +3201,7 @@ class ChimeraService:
         processes = self.refresh_processes(force=force)
         available = {int(item["pid"]): item for item in processes}
         if pid not in available:
-            running = self.controller.snapshot().get("pid")
+            running = next((value for value in self.controller.running_pids() if value in available), None)
             pid = (
                 running
                 if isinstance(running, int) and running in available
@@ -2512,7 +3214,7 @@ class ChimeraService:
         live = (
             self.live_state(pid, boss_mode)
             if isinstance(pid, int)
-            else {"bossMode": boss_mode, "statusLabel": ui_text("web.noAccount"), "modeReady": False}
+            else {"bossMode": boss_mode, "areaLabel": "", "modeReady": False}
         )
         self.warm_hero_catalog(pid)
         team = live.get("teamHeroIds") if isinstance(live, dict) else []
@@ -2534,7 +3236,9 @@ class ChimeraService:
             "language": self.ui_preferences()["language"],
             "difficulties": difficulties if isinstance(difficulties, list) else [],
             "state": live,
-            "controller": self.controller.snapshot(boss_mode),
+            "controller": self.controller.snapshot(pid, boss_mode),
+            "activities": self.activities(),
+            "network": self.network_states(),
             "update": self.update_state(),
             "cacheStatus": (
                 ui_text("web.cacheStatus", difficultiesCount=len(difficulties) if isinstance(difficulties, list) else 0, get=self.visual_cache_status.get('avatars', 0), get2=self.visual_cache_status.get('skills', 0), get3=self.visual_cache_status.get('rewards', 0))
@@ -2563,8 +3267,31 @@ class ChimeraService:
         with self.lock:
             bundle = self.strategy_bundle(boss_mode)
             config = normalized_strategy(bundle["config"], bundle["config"], boss_mode)
+            if self.daily_running(pid):
+                raise RuntimeError(ui_text("web.dailyRunning"))
+            if self.score_active(pid):
+                raise RuntimeError(ui_text("score.busy"))
             self.controller.start(pid, name, user_id, boss_mode, config=config, strategy_id=bundle["activeStrategyId"])
-        return self.controller.snapshot(boss_mode)
+        return self.controller.snapshot(pid, boss_mode)
+
+    @classmethod
+    def daily_running(cls, pid: Any) -> bool:
+        with cls.DAILY_JOBS_LOCK:
+            job = cls.DAILY_JOBS.get(pid) if isinstance(pid, int) else None
+            return bool(job and job.get("running"))
+
+    def activities(self) -> dict[str, str]:
+        """What each game client does now: a takeover (its boss) or the daily run."""
+        result = {str(pid): mode for pid, mode in self.controller.activities().items()}
+        for pid, job in list(getattr(self, "score_jobs", {}).items()):
+            snapshot = job.snapshot()
+            if snapshot["running"]:
+                result[str(pid)] = snapshot["mode"]
+        with self.DAILY_JOBS_LOCK:
+            for pid, job in self.DAILY_JOBS.items():
+                if job.get("running"):
+                    result.setdefault(str(pid), "daily")
+        return result
 
     def asset(self, kind: str, parts: list[str]) -> Path | None:
         if kind in TEAM_ICON_BUNDLES and len(parts) == 1:
@@ -2765,6 +3492,38 @@ class ChimeraHandler(BaseHTTPRequestHandler):
                 pid = int(raw_pid) if raw_pid and str(raw_pid).isdigit() else None
                 self._json({"heroes": self.server.service.roster(pid)})
                 return
+            if parsed.path == "/api/tournaments":
+                if not self._write_authorized():
+                    self._error(PermissionError(ui_text("web.sessionExpired")), HTTPStatus.FORBIDDEN)
+                    return
+                raw_user = query.get("user", [""])[0]
+                raw_client = query.get("pid", [""])[0]
+                self._json(self.server.service.tournament_board(
+                    int(raw_client) if raw_client.isdigit() else None, int(raw_user) if raw_user.isdigit() else None))
+                return
+            if parsed.path == "/api/daily-quests":
+                if not self._write_authorized():
+                    self._error(PermissionError(ui_text("web.sessionExpired")), HTTPStatus.FORBIDDEN)
+                    return
+                raw_pid = query.get("pid", [None])[0]
+                pid = int(raw_pid) if raw_pid and str(raw_pid).isdigit() else None
+                self._json(self.server.service.daily_quests(pid))
+                return
+            if parsed.path == "/api/daily-rules":
+                if not self._write_authorized():
+                    self._error(PermissionError(ui_text("web.sessionExpired")), HTTPStatus.FORBIDDEN)
+                    return
+                raw_pid = query.get("pid", [None])[0]
+                self._json(self.server.service.daily_rules(int(raw_pid) if raw_pid and str(raw_pid).isdigit() else None))
+                return
+            if parsed.path == "/api/daily-quests/run":
+                if not self._write_authorized():
+                    self._error(PermissionError(ui_text("web.sessionExpired")), HTTPStatus.FORBIDDEN)
+                    return
+                raw_pid = query.get("pid", [None])[0]
+                pid = int(raw_pid) if raw_pid and str(raw_pid).isdigit() else None
+                self._json(self.server.service.daily_job(pid))
+                return
             if parsed.path == "/api/hero-data":
                 if not self._write_authorized():
                     self._error(PermissionError(ui_text("web.sessionExpired")), HTTPStatus.FORBIDDEN)
@@ -2850,7 +3609,7 @@ class ChimeraHandler(BaseHTTPRequestHandler):
             return
         try:
             body = self._body()
-            if self.path != "/api/ui-error":
+            if self.path not in ("/api/ui-error", "/api/launcher", "/api/score-run"):
                 try:
                     self.server.service.use_strategy_account(body.get("pid"))
                 except Exception as error:  # Never block a request on the account lookup.
@@ -2944,7 +3703,7 @@ class ChimeraHandler(BaseHTTPRequestHandler):
                 pid = body.get("pid")
                 boss_mode = normalize_mode(body.get("bossMode", "chimera"))
                 self.server.service.controller.stop(pid if isinstance(pid, int) else None)
-                self._json({"controller": self.server.service.controller.snapshot(boss_mode)})
+                self._json({"controller": self.server.service.controller.snapshot(pid, boss_mode)})
                 return
             if self.path == "/api/chimera-simulation/start":
                 self._json({"job": self.server.service.start_simulation(body)})
@@ -2963,10 +3722,73 @@ class ChimeraHandler(BaseHTTPRequestHandler):
             if self.path == "/api/update":
                 self._json(self.server.service.update_action(str(body.get("action") or "")))
                 return
+            if self.path == "/api/score-run":
+                self._json(self.server.service.score_action(body))
+                return
+            if self.path == "/api/launcher":
+                queue = self.server.service.account_queue
+                action = body.get("action")
+                if action == "queueStatus" or action == "queueStop":
+                    if action == "queueStop":
+                        queue.stop.set()
+                    self._json(queue.snapshot())
+                    return
+                if action == "accounts":
+                    self._json(queue.scan())
+                    return
+                if action == "queue":
+                    self._json(queue.start(body.get("names"), body.get("confirmed")))
+                    return
+                if queue.snapshot()["running"]:
+                    raise RuntimeError(ui_text("launch.busy"))
+                if body.get("action") == "focus":
+                    pid = body.get("pid")
+                    if (type(pid) is not int or type(body.get("user")) is not int
+                            or (latest_account_state(pid) or {}).get("userId") != body["user"]
+                            or not focus_game(pid)):
+                        raise RuntimeError(ui_text("launch.focusFailed"))
+                    self._json({"ok": True})
+                    return
+                if action not in ("open", "raid"):
+                    raise ValueError(ui_text("launch.invalid"))
+                desktop_lifecycle_log(f"launcher_requested action={action}")
+                result = plarium_launcher.launch(action)
+                self.server.service.launch_watch_until = time.monotonic() + 180
+                self._json(result)
+                return
+            if self.path == "/api/daily-quests/run":
+                raw_pid = body.get("pid")
+                pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
+                service = self.server.service
+                with service.lock:
+                    if service.controller.running(pid):
+                        raise RuntimeError(ui_text("web.takeoverRunning"))
+                    if service.score_active(pid):
+                        raise RuntimeError(ui_text("score.busy"))
+                    result = service.run_daily(pid, restart=body.get("restart") is True)
+                self._json(result)
+                return
+            if self.path == "/api/daily-rules":
+                raw_pid = body.get("pid")
+                pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
+                self._json(self.server.service.save_daily_rules(body.get("rules"), pid))
+                return
+            if self.path == "/api/daily-quests/return":
+                self._json(self.server.service.return_daily(body.get("pid"), body.get("user")))
+                return
+            if self.path == "/api/daily-quests/stop":
+                raw_pid = body.get("pid")
+                pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
+                self._json(self.server.service.stop_daily(pid))
+                return
+            if self.path == "/api/diagnostics":
+                self._json(self.server.service.diagnostics())
+                return
             if self.path == "/api/logs/clear":
                 boss_mode = normalize_mode(body.get("bossMode", "chimera"))
-                self.server.service.controller.clear_logs(boss_mode)
-                self._json({"controller": self.server.service.controller.snapshot(boss_mode)})
+                pid = body.get("pid")
+                self.server.service.controller.clear_logs(pid, boss_mode)
+                self._json({"controller": self.server.service.controller.snapshot(pid, boss_mode)})
                 return
             self._error(FileNotFoundError(ui_text("web.apiNotFound")), HTTPStatus.NOT_FOUND)
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
@@ -3177,14 +3999,15 @@ def self_test() -> int:
     assert thor_asset is not None and thor_asset.is_file()
     thor_runtime_asset = service.asset("hero", ["9176"])
     assert thor_runtime_asset == thor_asset
-    service.controller.append("chimera-log-selftest", "chimera")
-    service.controller.append("hydra-log-selftest", "hydra")
-    assert service.controller.snapshot("chimera")["logs"] == ["chimera-log-selftest"]
-    assert service.controller.snapshot("hydra")["logs"] == ["hydra-log-selftest"]
-    service.controller.clear_logs("chimera")
-    assert service.controller.snapshot("chimera")["logs"] == []
-    assert service.controller.snapshot("hydra")["logs"] == ["hydra-log-selftest"]
-    service.controller.clear_logs("hydra")
+    service.controller.manager(1).append("chimera-log-selftest", "chimera")
+    service.controller.manager(1).append("hydra-log-selftest", "hydra")
+    assert service.controller.snapshot(1, "chimera")["logs"] == ["chimera-log-selftest"]
+    assert service.controller.snapshot(1, "hydra")["logs"] == ["hydra-log-selftest"]
+    assert service.controller.snapshot(2, "hydra")["logs"] == []  # another client's own logs
+    service.controller.clear_logs(1, "chimera")
+    assert service.controller.snapshot(1, "chimera")["logs"] == []
+    assert service.controller.snapshot(1, "hydra")["logs"] == ["hydra-log-selftest"]
+    service.controller.clear_logs(1, "hydra")
     import webview
 
     assert callable(webview.create_window)
@@ -3277,12 +4100,15 @@ def main() -> int:
         url = f"http://127.0.0.1:{port}/?token={token}"
         server_thread = threading.Thread(target=server.serve_forever, daemon=True, name="chimera-ui-http")
         server_thread.start()
+        service.start_net_guard()
         # One update check per launch, in the packaged tool (or with a local test feed);
         # after that only when the user asks in the update dialog.
         if service.updater.can_install or service.updater.local:
             service.updater.check()
+        # The address goes only to a launcher that captured the output (a double-clicked window has none):
+        # it lets a local script start a daily run in a restarted window, as the user asked (2026-12-21).
+        desktop_log(url)
         if args.no_window:
-            desktop_log(url)
             while True:
                 time.sleep(0.5)
         import webview

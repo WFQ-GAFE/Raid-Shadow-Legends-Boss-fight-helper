@@ -40,6 +40,8 @@ LATEST_RELEASE_API = f"https://api.github.com/repos/{REPOSITORY}/releases/latest
 RELEASES_PAGE = f"https://github.com/{REPOSITORY}/releases/latest"
 # Tests and local trials only: a feed served from this computer.
 FEED_VARIABLE = "RSL_UPDATE_FEED"
+# Where a running packaged exe reads its own files (chimera_web): never handed to the next version.
+RESOURCE_ROOT_VARIABLE = "CHIMERA_RESOURCE_ROOT"
 LOCAL_HOSTS = ("127.0.0.1", "localhost")
 ASSET_NAME = re.compile(r"^RSL-Boss-helper-(\d+(?:\.\d+){1,3})\.exe$")
 MAX_ASSET_BYTES = 200 * 1024 * 1024
@@ -394,8 +396,10 @@ class AppUpdater:
 
     @staticmethod
     def restart(exe: Path, pid: int) -> None:
-        """Start ``exe`` as a fresh instance (its own PyInstaller unpacking) that waits for ``pid``."""
-        environment = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
+        """Start ``exe`` as a fresh instance (its own PyInstaller unpacking) that waits for ``pid``.
+        This instance's resource folder is not passed on: it is deleted when this one exits."""
+        environment = {key: value for key, value in os.environ.items() if key != RESOURCE_ROOT_VARIABLE}
+        environment["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
         flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         subprocess.Popen([str(exe), "--after-update", str(pid)], cwd=str(exe.parent), env=environment,
                          close_fds=True, creationflags=flags if os.name == "nt" else 0)
