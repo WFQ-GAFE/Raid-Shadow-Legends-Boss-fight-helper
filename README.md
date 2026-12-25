@@ -27,8 +27,8 @@ Current version: **1.1.7** ([release notes / notas da versão](docs/1.1.7-releas
 
 ## What's new in 1.1.7 / 1.1.7 新功能
 
-- **Daily** — Choose Daily and Advanced Quests, review resource settings, and resume unfinished steps the same day. Doom Tower can try each new boss floor once with the team RAID loads.<br>
-  **日常**　勾选日常和高级任务，检查资源设置后开始，当天可继续未完成步骤。末日之塔可用游戏带入的队伍挑战首领层，每轮每层一次。
+- **Daily** — Choose Daily and Advanced Quests, review resource settings, and resume unfinished steps the same day. Some Daily and Advanced Quests still require manual play, including Live Arena and quests with specific team requirements.<br>
+  **日常**　勾选日常和高级任务，检查资源设置后开始，当天可继续未完成步骤。部分日常和高级任务仍需手动完成，例如实时竞技场和指定队伍阵容的任务。
 - **Events** — Check local times, personal milestones, points and group rewards for tournaments and events.<br>
   **赛程**　查看锦标赛和活动的本地时间、积分、个人里程碑及小组排名奖励。
 - **Battles** — Pick a cleared Campaign or Dungeon stage and team in RAID. Set a battle limit or an optional score target (experimental). Inbox refills and gem spending are off by default.<br>
