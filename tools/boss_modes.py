@@ -185,7 +185,6 @@ def strategy_template(mode: Any = "chimera") -> dict[str, Any]:
     spec = MODE_SPECS[mode_id]
     objectives: dict[str, Any] = {
         "minimumDamage": 0,
-        "maxRegroupRetries": 10,
         "onAllMetAtResult": "hold_for_user",
     }
     if spec["hasTrials"]:

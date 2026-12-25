@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import { Gem, Users, X } from 'lucide-react'
+import { DISPLAY_STATS } from './heroLabels'
 import { backendText, type MessageKey, type UiLanguage, useI18n } from './i18n'
 
 // The prepared team as the hero screen shows it (tools/team_preview.py):
@@ -41,12 +42,7 @@ export type TeamSnapshot = {
 export type TeamPreviewSummaryState = { revision: string; status?: string; bossMode?: string; heroes?: number }
 
 type Lang = UiLanguage
-// StatKindId 1..8 in the hero screen's order.
-// Battle stat ids 1..8 in the order the hero screen shows them.
-const STATS: [number, MessageKey][] = [
-  [1, 'hero.stat.Health'], [2, 'hero.stat.Attack'], [3, 'hero.stat.Defence'], [4, 'hero.stat.Speed'],
-  [7, 'hero.stat.CriticalChance'], [8, 'hero.stat.CriticalDamage'], [5, 'hero.stat.Resistance'], [6, 'hero.stat.Accuracy'],
-]
+const STATS: [number, MessageKey][] = DISPLAY_STATS.map(({ index, stat }) => [index + 1, `hero.stat.${stat}` as MessageKey])
 // Mastery ids 5001xx / 5002xx / 5003xx are the three trees.
 const TREES: [number, MessageKey][] = [[1, 'mastery.tree.1'], [2, 'mastery.tree.2'], [3, 'mastery.tree.3']]
 
@@ -60,26 +56,29 @@ function icon(kind: 'set' | 'blessing' | 'mastery' | 'relic', name: string | num
 }
 
 function GameIcon({ src, title, size = 34 }: { src?: string; title: string; size?: number }) {
-  return src
-    ? <img className="game-icon" src={src} alt={title} title={title} width={size} height={size} loading="lazy" onError={(event) => { event.currentTarget.style.visibility = 'hidden' }} />
-    : <span className="game-icon empty" style={{ width: size, height: size }} title={title} />
+  const [failed, setFailed] = useState<string>()
+  return src && src !== failed
+    ? <img className="game-icon" src={src} alt={title} title={title} width={size} height={size} loading="lazy" onError={() => setFailed(src)} />
+    : <span className="game-icon empty" style={{ width: size, height: size }} title={title}>{title.slice(0, 1) || '?'}</span>
 }
 
-// A game icon with a small corner number (pieces, relic or skill level); names
-// only in the tooltip, so the row reads the same in every language.
-function IconBadge({ src, title, badge, shape = 'square', hideWithoutIcon = false }: {
+function IconBadge({ src, title, label, badge, shape = 'square', hideWithoutIcon = false }: {
+  label?: string
   src?: string
   title: string
   badge?: string
   shape?: 'square' | 'round' | 'card'
   hideWithoutIcon?: boolean
 }) {
-  const [failed, setFailed] = useState(false)
-  if ((failed || !src) && hideWithoutIcon) return null
+  const [failed, setFailed] = useState<string>()
+  if ((failed === src || !src) && hideWithoutIcon) return null
   return (
-    <span className={`icon-badge ${shape}`} title={title}>
-      {src && !failed ? <img src={src} alt={title} loading="lazy" onError={() => setFailed(true)} /> : <span className="icon-badge-empty" />}
-      {badge && <em>{badge}</em>}
+    <span className="kit-entry" title={title}>
+      <span className={`icon-badge ${shape}`}>
+        {src && failed !== src ? <img src={src} alt={label ? '' : title} loading="lazy" onError={() => setFailed(src)} /> : <Gem size={16} />}
+        {badge && <em>{badge}</em>}
+      </span>
+      {label && <span data-i18n-skip>{label}</span>}
     </span>
   )
 }
@@ -113,7 +112,8 @@ export function TeamPreviewSummary({ preview, reference, onOpenPreview, onOpenRe
   )
 }
 
-export function TeamPreviewDialog({ snapshot, title, description, onClose, heroName, heroAvatar, skillName }: {
+export function TeamPreviewDialog({ snapshot, title, description, onClose, heroName, heroAvatar, skillName, skillSlot }: {
+  skillSlot: (heroTypeId: number, skillTypeId: number) => number | undefined
   language: Lang
   snapshot: TeamSnapshot | null
   title: string
@@ -163,19 +163,19 @@ export function TeamPreviewDialog({ snapshot, title, description, onClose, heroN
                       <small>{t('teamPreview.sets')}</small>
                       <div>{(hero.sets ?? []).map((item) => {
                         const name = names.sets?.[String(item.set)] ?? t('teamPreview.set', { set: item.set })
-                        return <IconBadge key={item.set} src={icon('set', icons.sets?.[String(item.set)])} title={`${name} ×${item.pieces}`} badge={`×${item.pieces}`} />
+                        return <IconBadge key={item.set} label={name} src={icon('set', icons.sets?.[String(item.set)])} title={`${name} ×${item.pieces}`} badge={`×${item.pieces}`} />
                       })}{!(hero.sets ?? []).length && <span className="muted">—</span>}</div>
                     </div>
                     <div>
                       <small>{t('teamPreview.blessing')}</small>
                       <div>{blessingName
-                        ? <IconBadge shape="card" src={icon('blessing', icons.blessings?.[String(hero.blessing)])} title={blessingName} />
+                        ? <IconBadge shape="card" label={blessingName} badge={hero.awakened ? `${hero.awakened}★` : undefined} src={icon('blessing', icons.blessings?.[String(hero.blessing)])} title={blessingName} />
                         : <span className="muted">—</span>}</div>
                     </div>
                     <div>
                       <small>{t('teamPreview.relic')}</small>
                       <div>{relicName
-                        ? <IconBadge src={icon('relic', hero.relic?.typeId)} title={t('teamPreview.level2', { relicName, level: hero.relic!.level })} badge={String(hero.relic!.level)} />
+                        ? <IconBadge label={relicName} src={icon('relic', hero.relic?.typeId)} title={t('teamPreview.level2', { relicName, level: hero.relic!.level })} badge={String(hero.relic!.level)} />
                         : <span className="muted">—</span>}</div>
                     </div>
                     <div>
@@ -184,7 +184,8 @@ export function TeamPreviewDialog({ snapshot, title, description, onClose, heroN
                         // The skill catalog comes from battle skill lists, which leave out passives.
                         const name = skillName(hero.typeId, skill.typeId)
                         const label = name && name !== String(skill.typeId) ? name : t('teamPreview.passiveSkill')
-                        return <IconBadge key={skill.typeId} shape="round" hideWithoutIcon src={`/api/asset/skill/${hero.typeId}/${skill.typeId}`}
+                        const slot = skillSlot(hero.typeId, skill.typeId)
+                        return <IconBadge key={skill.typeId} shape="round" label={slot ? 'A' + slot : undefined} hideWithoutIcon={!slot} src={`/api/asset/skill/${hero.typeId}/${skill.typeId}`}
                           title={`${label} · Lv${skill.level}`} badge={String(skill.level)} />
                       })}</div>
                     </div>

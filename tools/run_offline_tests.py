@@ -5,8 +5,12 @@ import sys
 from pathlib import Path
 
 MODULES = (
+    "test_tournaments",
+    "test_game_area",
+    "test_score_run", "test_daily_resume", "test_plarium_launcher",
     "test_boss_modes", "test_boss_skills", "test_chimera_strategy_tree", "test_chimera_strategy_fuzz",
-    "test_chimera_lifecycle_flow", "test_strategy_transfer", "test_effect_catalog",
+    "test_chimera_lifecycle_flow", "test_daily_quests", "test_daily_battles", "test_daily_arena", "test_daily_ui", "test_daily_resources", "test_daily_forge", "test_daily_tower", "test_daily_crypts", "test_daily_fortress", "test_daily_modes", "test_daily_rerun", "test_net_guard", "test_controller_hub", "test_strategy_transfer",
+    "test_effect_catalog",
     "test_inject_protocol", "test_controller_pause", "test_studio_regressions", "test_decision_diagnostics",
     "test_agent_version_safety",
     "test_release_publish",

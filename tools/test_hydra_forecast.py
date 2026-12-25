@@ -26,6 +26,8 @@ from ui_text import render
 
 
 WORDS = [[11, 12, 13, 14], [21, 22, 23, 24], [31, 32, 33, 34]]
+# The damage counter at each of the three decisions, live and simulated.
+DAMAGE = [0, 500_000, 1_200_000]
 
 
 def forecast_result(marks: list[tuple[int, int, int]], status: str = "complete") -> dict[str, Any]:
@@ -35,7 +37,8 @@ def forecast_result(marks: list[tuple[int, int, int]], status: str = "complete")
         "battleSetupId": "ab" * 16, "seed": 7,
         "decisions": [
             {"turn": turn, "playerTurnCount": index, "activeHeroId": index,
-             "activeHeroTypeId": 100 + index, "rngBefore": WORDS[index], "status": "command"}
+             "activeHeroTypeId": 100 + index, "rngBefore": WORDS[index], "status": "command",
+             "damage": DAMAGE[index]}
             for index, turn in enumerate((1, 2, 3))
         ],
         "marks": [{"markIndex": index, "applyTurn": turn, "actorId": actor, "heroTypeId": hero}
@@ -44,7 +47,7 @@ def forecast_result(marks: list[tuple[int, int, int]], status: str = "complete")
 
 
 def live_state(index: int, *, turn: int | None = None, words: list[int] | None = None,
-               marked_actor: int | None = 0) -> dict[str, Any]:
+               marked_actor: int | None = 0, damage: float | None = None) -> dict[str, Any]:
     turn = (1, 2, 3)[index] if turn is None else turn
     heroes = []
     for actor in range(3):
@@ -54,7 +57,8 @@ def live_state(index: int, *, turn: int | None = None, words: list[int] | None =
                        "dead": False, "battlePosition": actor + 1, "effects": effects})
     return {
         "type": "decision_state", "bossMode": "hydra", "pid": 1234, "battleGeneration": 3,
-        "battle": {"turn": turn, "playerTurnCount": index, "waitingForManualCommand": True},
+        "battle": {"turn": turn, "playerTurnCount": index, "waitingForManualCommand": True,
+                   "currentDamage": DAMAGE[index] if damage is None else damage},
         "activeHeroId": index, "activeHeroTypeId": 100 + index,
         "battleRandom": {"available": True, "turn": turn, "words": words or WORDS[index],
                          "battleSetupId": "ab" * 16, "seed": 7},
@@ -546,6 +550,175 @@ def test_forecast_launches_never_open_a_console_window():
             except OSError:
                 pass
         assert popen.call_args.kwargs.get("creationflags") == hidden
+
+
+def test_a_broken_devour_condition_is_certain_before_the_battle_ends():
+    from hydra_forecast import partial_forecast, retry_is_certain
+
+    state = {"battle": {"turn": 120}, "heroes": [{"id": 0, "typeId": 100}, {"id": 1, "typeId": 101}]}
+    marks = [{"actorId": 0, "effectId": 5, "applyTurn": 0, "commandIndex": -1},
+             {"actorId": 1, "effectId": 6, "applyTurn": 100, "commandIndex": 90}]
+    never = retry_is_certain([{"relation": "neverMarked", "heroTypeIds": [100]}])
+    # Marked but not swallowed: the hero may still die first, or the battle end.
+    assert not never(partial_forecast(state, marks[:1], []))
+    assert not never(partial_forecast(state, marks, []))
+    swallow = [{"actorId": 0, "effectId": 9, "applyTurn": 100, "commandIndex": 90, "turn": 100}]
+    partial = partial_forecast(state, marks, swallow)
+    assert never(partial) and partial["horizon"] == "decided" and partial["turn"] == 120
+    # A mark-order condition is settled as soon as that mark exists.
+    order = retry_is_certain([{"markIndex": 2, "relation": "isNoneOf", "heroTypeIds": [101]}])
+    assert not order(partial_forecast(state, marks[:1], [])) and order(partial_forecast(state, marks, []))
+    assert retry_is_certain([]) is None and retry_is_certain(None) is None
+    # An event the state cannot name is no ground to stop.
+    assert partial_forecast({"battle": {}, "heroes": []}, marks, []) is None
+    # A forecast ended early has no final damage: the damage goal is not judged on it,
+    # and without a broken condition it decides nothing.
+    decided = {**partial, "hydraDamage": 5}
+    verdict = evaluate_conditions([{"relation": "neverMarked", "heroTypeIds": [100]}], decided, 1000)
+    assert verdict["verdict"] == "retry" and verdict["damage"] is None and len(verdict["violations"]) == 1
+    nothing = evaluate_conditions([{"relation": "neverMarked", "heroTypeIds": [105]}], decided, 1000)
+    assert nothing["verdict"] == "unknown" and nothing["reason"] == "early_stop_not_confirmed"
+
+
+def test_monitor_regroups_on_a_forecast_that_ended_early():
+    with tempfile.TemporaryDirectory() as folder:
+        messages: list[str] = []
+        result = forecast_result([(0, 0, 100), (40, 1, 101)])
+        result.update(horizon="decided", turn=41, decidedEarly=True, hydraDamage=123)
+        asked: dict[str, Any] = {}
+        monitor = monitor_with(result, messages, Path(folder))
+        runner = monitor.runner
+        monitor.runner = lambda *args, **kwargs: (asked.update(kwargs), runner(*args, **kwargs))[1]
+        cfg = config([{"markIndex": 2, "relation": "isNoneOf", "heroTypeIds": [101]}])
+        cfg["objectives"]["minimumDamage"] = 10 ** 9
+        trigger = drive(monitor, cfg, [live_state(0), live_state(1)])
+        assert callable(asked.get("early_retry"))
+        assert trigger is not None and trigger.mark_index == 2 and trigger.predicted_damage is None
+        telemetry = monitor.telemetry()
+        assert telemetry["verdict"] == "retry" and telemetry["horizon"] == "decided"
+        # No battle total; the damage up to the turn it stopped on instead.
+        assert telemetry["predictedDamage"] is None and telemetry["damageSoFar"] == 123
+        text = " ".join(render(item, "zh-CN") for item in messages)
+        assert "第 41 回合，已能判定" in text and "预计整场伤害" not in text
+        assert "截至第 41 回合伤害 123" in text
+    with tempfile.TemporaryDirectory() as folder:
+        # Ended early, yet the full evaluation finds no broken condition: no regroup.
+        messages = []
+        result = forecast_result([(0, 0, 100), (40, 1, 101)])
+        result.update(horizon="decided", turn=41, decidedEarly=True)
+        monitor = monitor_with(result, messages, Path(folder))
+        cfg = config([{"markIndex": 2, "relation": "isNoneOf", "heroTypeIds": [105]}])
+        assert drive(monitor, cfg, [live_state(0), live_state(1)]) is None
+        assert monitor.telemetry()["status"] == "unavailable"
+
+
+def test_run_forecast_stops_the_engine_when_the_regroup_is_certain():
+    import subprocess
+    import sys
+    from unittest import mock
+
+    import hydra_forecast
+    from hydra_forecast import retry_is_certain, run_forecast
+    from hydra_simulation import battle_report
+
+    engine = r"""
+import json, sys
+state = {"battle": {"turn": 77}, "heroes": [{"id": 0, "typeId": 100}, {"id": 1, "typeId": 101}]}
+marks = [{"commandIndex": -1, "turn": 0, "actorId": 0, "effectId": 5, "applyTurn": 0},
+         {"commandIndex": 60, "turn": 76, "actorId": 1, "effectId": 6, "applyTurn": 76}]
+print(json.dumps({"type": "decision_request", "sequence": 1, "events": {"marks": marks, "swallows": []},
+                  "state": state}), flush=True)
+reply = sys.stdin.readline().rstrip("\n").split("\t")
+report = {"appContainer": True, "capabilityCount": 0, "parentMemoryAccessDenied": True,
+          "phase": "policy_forecast_executed", "policyDriven": True, "turn": 77, "battleFinished": False,
+          "stopReason": "policy_stopped" if reply[0] == "stop" else "unexpected:" + reply[0],
+          "policyStop": {"reason": "policy_stopped", "detail": reply[-1]}, "commands": 61, "hydraDamage": 4242,
+          "effectiveMaxTurnsInBattle": 1000, "seed": 7, "stageId": 8039003,
+          "playerActors": [{"actorId": 0, "heroTypeId": 100, "inventoryHeroId": 1},
+                           {"actorId": 1, "heroTypeId": 101, "inventoryHeroId": 2}],
+          "actors": [], "resultHungerEvents": marks, "resultSwallowEvents": [],
+          "hungerEvents": [{"actorId": 0, "appliedEffectId": 5, "applyTurn": 0},
+                           {"actorId": 1, "appliedEffectId": 6, "applyTurn": 76}], "turns": []}
+print(json.dumps({"childExitCode": 0, "timedOut": False, "elapsedMs": 5, "nativeFault": None,
+                  "observation": report}), flush=True)
+"""
+    real_popen = subprocess.Popen
+    strategy = {"bossMode": "hydra", "rules": [{"action": {"type": "cast"}}]}
+    conditions = [{"markIndex": 2, "relation": "isNoneOf", "heroTypeIds": [101]}]
+    with tempfile.TemporaryDirectory() as folder:
+        source = Path(folder)
+        (source / "battle-setup.msgpack").write_bytes(b"x")
+        (source / "battle-settings.msgpack").write_bytes(b"x")
+        (source / "engine.py").write_text(engine, encoding="utf-8")
+        launch = lambda command, **kwargs: real_popen([sys.executable, str(source / "engine.py")], **kwargs)
+        with mock.patch.object(hydra_forecast.subprocess, "Popen", side_effect=launch):
+            result = run_forecast(source / "probe.exe", source, strategy, early_retry=retry_is_certain(conditions))
+    assert result["status"] == "complete" and result["horizon"] == "decided" and result["decidedEarly"] is True
+    assert result["policyStop"]["detail"] == "forecast_decided" and result["decisions"] == []
+    assert [mark["heroTypeId"] for mark in result["marks"]] == [100, 101]
+    verdict = evaluate_conditions(conditions, result, 10 ** 9)
+    assert verdict["verdict"] == "retry" and verdict["violations"][0]["applyTurn"] == 76 and verdict["damage"] is None
+    # Its report: a run that ended once the regroup was certain, without a whole-battle damage.
+    summary, run = battle_report("battle-x", {**strategy, "objectives": {"devourOrderRetryConditions": conditions,
+                                                                        "minimumDamage": 10 ** 9}},
+                                 {"stageId": 8039003, "seed": 7, "teamHeroTypeIds": [100, 101]}, "forecast:x", result)
+    assert run["status"] == "decided" and summary["runs"][0]["status"] == "decided"
+    assert summary["runs"][0]["damage"] is None and summary["runs"][0]["verdict"]["verdict"] == "retry"
+    assert summary["runs"][0]["damageSoFar"] == 4242
+    assert summary["aggregate"]["finishedRuns"] == 1 and summary["aggregate"]["battleEndRuns"] == 0
+
+
+def test_live_damage_must_agree_with_the_forecast():
+    cfg = config([{"markIndex": 2, "relation": "isNoneOf", "heroTypeIds": [101]}])
+    # A simulation that counts no damage while the game shows some (game 11.90 changed the
+    # damage method's return type): same turns and random state, yet not this battle.
+    with tempfile.TemporaryDirectory() as folder:
+        messages: list[str] = []
+        result = forecast_result([(0, 0, 100), (40, 1, 101)])
+        for decision in result["decisions"]:
+            decision["damage"] = 0
+        monitor = monitor_with(result, messages, Path(folder))
+        assert drive(monitor, cfg, [live_state(0), live_state(1, damage=713_700)]) is None
+        telemetry = monitor.telemetry()
+        assert telemetry["status"] == "unavailable" and telemetry["reason"] == "live_window_differs"
+        assert any("实战伤害 713.7K，推演为 0" in render(item, "zh-CN") for item in messages)
+    # The live counter one action behind is the same battle; further behind is not.
+    for live, regroups in ((320_000, True), (0, True), (499_990, True), (700_000, False)):
+        with tempfile.TemporaryDirectory() as folder:
+            monitor = monitor_with(forecast_result([(0, 0, 100), (40, 1, 101)]), [], Path(folder))
+            trigger = drive(monitor, cfg, [live_state(0), live_state(1, damage=live)])
+            assert (trigger is not None) is regroups, live
+    with tempfile.TemporaryDirectory() as folder:
+        monitor = monitor_with(forecast_result([(0, 0, 100), (40, 1, 101)]), [], Path(folder))
+        states = [live_state(0), live_state(1), live_state(2, damage=400_000)]  # below the previous decision
+        assert drive(monitor, cfg, states[:1] + states[2:]) is None
+        assert monitor.telemetry()["reason"] == "live_window_differs"
+
+
+def test_a_damage_only_regroup_waits_for_a_live_turn_with_damage():
+    cfg = config([])
+    cfg["objectives"]["minimumDamage"] = 10_000_000_000
+    with tempfile.TemporaryDirectory() as folder:
+        result = forecast_result([(0, 0, 100)])
+        result["hydraDamage"] = 5_000_000_000
+        monitor = monitor_with(result, [], Path(folder))
+        # Nothing has dealt damage live yet (the counter may also be an action behind).
+        assert drive(monitor, cfg, [live_state(0), live_state(1, damage=0)]) is None
+        assert monitor.battle.status == "running" and monitor.telemetry().get("verdict") is None
+        assert not monitor.verdict_ready(live_state(1, damage=0))
+        trigger = drive(monitor, cfg, [live_state(2)])
+        assert trigger is not None and trigger.cause == "damage"
+    with tempfile.TemporaryDirectory() as folder:
+        from simulation_common import DAMAGE_CHECK_WINDOWS
+
+        result = forecast_result([(0, 0, 100)])
+        result["hydraDamage"] = 5_000_000_000
+        turns = list(range(1, DAMAGE_CHECK_WINDOWS + 1))
+        result["decisions"] = [{"turn": turn, "playerTurnCount": 0, "activeHeroId": 0, "activeHeroTypeId": 100,
+                                "rngBefore": WORDS[0], "status": "command", "damage": 0} for turn in turns]
+        monitor = monitor_with(result, [], Path(folder))
+        assert drive(monitor, cfg, [live_state(0, turn=turn, damage=0) for turn in turns]) is None
+        assert monitor.telemetry()["status"] == "unavailable" and monitor.telemetry()["reason"] == "no_live_windows"
 
 
 if __name__ == "__main__":

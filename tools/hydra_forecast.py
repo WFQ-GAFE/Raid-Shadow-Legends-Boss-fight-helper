@@ -25,6 +25,7 @@ from typing import Any, Callable
 import chimera_controller as controller
 from engine_prestart import PrestartedEngine, popen_with
 from hydra_offline_policy import HydraOfflinePolicySession
+from simulation_common import engine_environment, repeats_engine_failure
 
 
 SCHEMA = 1
@@ -47,6 +48,12 @@ DAMAGE_MARGIN_MINIMUM = 50
 
 class ForecastError(RuntimeError):
     """A stable reason for an unknown forecast."""
+
+
+# A forecast ended by its caller once the regroup was certain: its horizon, and the
+# reason the engine reports for the stop.
+DECIDED_HORIZON = "decided"
+EARLY_STOP_REASON = "forecast_decided"
 
 
 def strategy_forecast_issue(strategy: dict[str, Any]) -> str | None:
@@ -181,6 +188,34 @@ def mark_stream(report: dict[str, Any]) -> list[dict[str, Any]]:
     return events
 
 
+def partial_forecast(state: dict[str, Any], mark_events: list[dict[str, Any]],
+                     swallow_events: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The marks and swallows so far, as evaluate_conditions reads a forecast (None when unreadable).
+
+    Marks only ever get added and a swallow never undoes: a condition they already
+    break stays broken however the battle goes on.
+    """
+    actors = [{"actorId": hero.get("id"), "heroTypeId": hero.get("typeId")}
+              for hero in state.get("heroes") or [] if isinstance(hero, dict)]
+    report = {"playerActors": actors, "resultHungerEvents": mark_events, "hungerEvents": [],
+              "resultSwallowEvents": swallow_events}
+    try:
+        marks = mark_stream(report)
+    except ForecastError:
+        return None
+    battle = state.get("battle") if isinstance(state.get("battle"), dict) else {}
+    return {"status": "complete", "marks": marks, "swallows": swallow_stream(report, marks),
+            "horizon": DECIDED_HORIZON, "turn": battle.get("turn")}
+
+
+def retry_is_certain(conditions: Any) -> Callable[[dict[str, Any]], bool] | None:
+    """For run_forecast: whether the marks and swallows so far already break a devour condition."""
+    if not isinstance(conditions, list) or not conditions:
+        return None
+    return lambda partial: any(item.get("cause") != "damage"
+                               for item in evaluate_conditions(conditions, partial)["violations"])
+
+
 def evaluate_conditions(conditions: list[dict[str, Any]], forecast: dict[str, Any],
                         minimum_damage: float = 0) -> dict[str, Any]:
     """Apply devourOrderRetryConditions and the damage goal to a complete forecast.
@@ -189,7 +224,9 @@ def evaluate_conditions(conditions: list[dict[str, Any]], forecast: dict[str, An
     regroups. Marks are counted per application event, including the opening
     mark and a re-mark after the marked hero died. The damage goal compares
     the battle's final Hydra damage (the UI counter's definition) with
-    ``minimum_damage``.
+    ``minimum_damage``. A forecast ended early (horizon "decided") has no final
+    damage: only its broken devour conditions count, and without one it decides
+    nothing.
     """
     if forecast.get("status") != "complete":
         return {"verdict": "unknown", "reason": forecast.get("reason") or "forecast_incomplete",
@@ -257,8 +294,12 @@ def evaluate_conditions(conditions: list[dict[str, Any]], forecast: dict[str, An
                                "actualActorId": actual["actorId"],
                                "applyTurn": actual["applyTurn"]})
     damage = None
+    decided_early = forecast.get("horizon") == DECIDED_HORIZON
+    if decided_early and not violations:
+        return {"verdict": "unknown", "reason": "early_stop_not_confirmed", "violations": [],
+                "unresolved": unresolved, "damage": None}
     if isinstance(minimum_damage, (int, float)) and not isinstance(minimum_damage, bool) \
-            and minimum_damage > 0:
+            and minimum_damage > 0 and not decided_early:
         predicted = forecast.get("hydraDamage")
         if not isinstance(predicted, int) or isinstance(predicted, bool):
             unresolved.append({"conditionIndex": None, "reason": "predicted_damage_unavailable"})
@@ -287,6 +328,7 @@ def _command_line(decision: dict[str, Any], sequence: int) -> str:
             f"{command['skillTypeId']}\t{command['targetId']}\n")
 
 
+@repeats_engine_failure
 def run_forecast(probe: Path, packed_input: Path, strategy: dict[str, Any], *,
                  team_selection: dict[str, Any] | None = None,
                  capability_memory: controller.SkillCapabilityMemory | None = None,
@@ -296,12 +338,16 @@ def run_forecast(probe: Path, packed_input: Path, strategy: dict[str, Any], *,
                  cancel: threading.Event | None = None,
                  session_factory: Callable[..., HydraOfflinePolicySession] = HydraOfflinePolicySession,
                  engine: PrestartedEngine | None = None,
+                 early_retry: Callable[[dict[str, Any]], bool] | None = None,
+                 keep_result_snapshots: bool = False,
                  ) -> dict[str, Any]:
     """Run one isolated original-engine battle driven by the list policy.
 
     ``session_factory`` may add report facts to each decision
     (hydra_simulation.HydraSimulationSession: the rule's number, a stall's report).
     ``engine``: one started ahead for this battle (engine_prestart), used when it fits.
+    ``early_retry`` (retry_is_certain): asked with partial_forecast whenever a mark or a
+    swallow is added; True ends the forecast there, its horizon then "decided".
     """
     started = time.monotonic()
     result: dict[str, Any] = {
@@ -327,12 +373,14 @@ def run_forecast(probe: Path, packed_input: Path, strategy: dict[str, Any], *,
     }
     session = session_factory(
         strategy, require_rng=False,
-        capability_memory=capability_memory or controller.SkillCapabilityMemory(),
-        team_selection=team_selection)
+        # Its own copy: the session learns into it, and a repeated battle starts from the same memory.
+        capability_memory=copy.deepcopy(capability_memory) if capability_memory else controller.SkillCapabilityMemory(),
+        team_selection=team_selection, owns_states=True)
     process, engine = popen_with(engine, probe, "forecast", str(max_game_turn), packed_input, lambda: subprocess.Popen(
         [str(probe), "forecast", str(packed_input), str(max_game_turn)],
         cwd=str(probe.parent), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
+        stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        env=engine_environment(keep_result_snapshots)))
     result["prestarted"] = engine is not None
     stderr_chunks: list[bytes] = []
     drain = threading.Thread(target=lambda: stderr_chunks.append(process.stderr.read()), daemon=True)
@@ -348,6 +396,9 @@ def run_forecast(probe: Path, packed_input: Path, strategy: dict[str, Any], *,
     watchdog.start()
     wrapper: dict[str, Any] | None = None
     decisions: list[dict[str, Any]] = result["decisions"]
+    mark_events: list[dict[str, Any]] = []
+    swallow_events: list[dict[str, Any]] = []
+    decided_early = False
     try:
         assert process.stdout is not None and process.stdin is not None
         while True:
@@ -370,6 +421,16 @@ def run_forecast(probe: Path, packed_input: Path, strategy: dict[str, Any], *,
                     raise ForecastError("decision_request_invalid")
                 if cancel is not None and cancel.is_set():
                     raise ForecastError("forecast_cancelled")
+                events = message.get("events")
+                if early_retry is not None and isinstance(events, dict):
+                    mark_events.extend(item for item in events.get("marks") or [] if isinstance(item, dict))
+                    swallow_events.extend(item for item in events.get("swallows") or [] if isinstance(item, dict))
+                    partial = partial_forecast(state, mark_events, swallow_events)
+                    if partial is not None and early_retry(partial):
+                        decided_early = True
+                        process.stdin.write(f"stop\t{sequence}\t{EARLY_STOP_REASON}\n".encode("ascii"))
+                        process.stdin.flush()
+                        continue
                 decision = session.decide(state)
                 battle = state.get("battle", {})
                 rng = state.get("battleRandom", {})
@@ -452,7 +513,8 @@ def run_forecast(probe: Path, packed_input: Path, strategy: dict[str, Any], *,
     except ForecastError as error:
         marks, swallows, marks_issue = [], None, str(error)
     stop = observation.get("stopReason")
-    if stop not in ("battle_finished", "game_turn_limit"):
+    decided_early = decided_early and stop == "policy_stopped"
+    if stop not in ("battle_finished", "game_turn_limit") and not decided_early:
         policy_stop = observation.get("policyStop") or {}
         last = decisions[-1] if decisions else {}
         result["reason"] = (f"{stop}:{policy_stop.get('detail') or last.get('reason') or ''}"
@@ -467,7 +529,10 @@ def run_forecast(probe: Path, packed_input: Path, strategy: dict[str, Any], *,
     result["swallows"] = swallows
     result["status"] = "complete"
     result["damageAmbiguousTurn"] = damage_ambiguous_turn(strategy, decisions)
-    result["horizon"] = "battle_finished" if stop == "battle_finished" else "turn_limit"
+    result["horizon"] = ("battle_finished" if stop == "battle_finished"
+                         else DECIDED_HORIZON if decided_early else "turn_limit")
+    if decided_early:
+        result["decidedEarly"] = True
     return result
 
 

@@ -86,7 +86,8 @@ struct ManagedRuntime {
         if (!result) throw std::runtime_error(std::string("Missing runtime export: ") + name);
         return reinterpret_cast<T>(result);
     }
-    ManagedRuntime(HMODULE module, void* domain, const char* assembly_name = "Unity.SharedModel.dll") : library(module) {
+    void* domain_{};
+    ManagedRuntime(HMODULE module, void* domain, const char* assembly_name = "Unity.SharedModel.dll") : library(module), domain_(domain) {
         std::size_t count = 0;
         auto all = api<void** (*)(void*, std::size_t*)>("il2cpp_domain_get_assemblies")(domain, &count);
         for (std::size_t i = 0; i < count; ++i) {
@@ -100,6 +101,27 @@ struct ManagedRuntime {
         auto value = api<void* (*)(void*, const char*, const char*)>("il2cpp_class_from_name")(image, name_space, name);
         if (!value) throw std::runtime_error(std::string("Missing class: ") + name_space + "." + name);
         return value;
+    }
+    // A class from whichever loaded assembly defines it.
+    void* klass_anywhere(const char* name_space, const char* name) const {
+        std::size_t count = 0;
+        auto all = api<void** (*)(void*, std::size_t*)>("il2cpp_domain_get_assemblies")(domain_, &count);
+        for (std::size_t i = 0; i < count; ++i) {
+            void* image = api<void* (*)(void*)>("il2cpp_assembly_get_image")(all[i]);
+            void* value = image ? api<void* (*)(void*, const char*, const char*)>("il2cpp_class_from_name")(image, name_space, name) : nullptr;
+            if (value) return value;
+        }
+        throw std::runtime_error(std::string("Missing class: ") + name_space + "." + name);
+    }
+    // A nested class (Outer+Name) of a class.
+    void* nested_class(void* outer, const char* name) const {
+        void* iterator = nullptr;
+        auto next = api<void* (*)(void*, void**)>("il2cpp_class_get_nested_types");
+        while (void* candidate = next(outer, &iterator)) {
+            auto candidate_name = api<const char* (*)(void*)>("il2cpp_class_get_name")(candidate);
+            if (candidate_name && std::strcmp(candidate_name, name) == 0) return candidate;
+        }
+        throw std::runtime_error(std::string("Missing nested class: ") + name);
     }
     void* object_class(void* object) const {
         if (!object) throw std::runtime_error("Null managed object");

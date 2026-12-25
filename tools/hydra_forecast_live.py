@@ -28,11 +28,12 @@ from convert_hydra_replay_source import ConversionError, convert
 from damage_units import damage_text
 from forecast_advice import advice as failure_note
 from engine_prestart import EnginePrestarter
-from hydra_forecast import MAX_GAME_TURN, evaluate_conditions, run_forecast
+from hydra_forecast import DECIDED_HORIZON, MAX_GAME_TURN, evaluate_conditions, retry_is_certain, run_forecast
 from hydra_replay_source import ReplaySourceError, validate_replay_source
 from hydra_simulation import HydraSimulationSession, battle_report, forecast_run
 from raid_processes import is_supported_raid_executable, process_path
-from simulation_common import battle_snapshot, write_run
+from simulation_common import (DAMAGE_CHECK_WINDOWS, battle_snapshot, damage_checked, decision_damage_parity,
+                               write_run)
 from strategy_storage import atomic_write_bytes, atomic_write_json
 from ui_text import ui_text
 
@@ -270,7 +271,14 @@ def live_window(state: dict[str, Any]) -> dict[str, Any] | None:
     return {"turn": battle.get("turn"), "playerTurnCount": battle.get("playerTurnCount"),
             "activeHeroId": state.get("activeHeroId"),
             "activeHeroTypeId": state.get("activeHeroTypeId"),
-            "words": list(rng["words"])}
+            "words": list(rng["words"]), "damage": battle.get("currentDamage")}
+
+
+def damage_so_far(forecast: dict[str, Any]) -> float | None:
+    """A forecast ended once the regroup was certain: the Hydra damage up to the turn it stopped."""
+    damage = forecast.get("hydraDamage")
+    return (damage if forecast.get("horizon") == DECIDED_HORIZON and isinstance(damage, (int, float))
+            and not isinstance(damage, bool) else None)
 
 
 def window_difference(forecast: dict[str, Any], window: dict[str, Any]) -> str | None:
@@ -284,6 +292,11 @@ def window_difference(forecast: dict[str, Any], window: dict[str, Any]) -> str |
             return ui_text(message, turn=window["turn"])
     if entry.get("rngBefore") != window["words"]:
         return ui_text("hydraForecast.turnRandomDiffers", turn=window["turn"])
+    # Same turn order and random state, yet another damage: the simulation counts damage
+    # differently from the game (a game update changed it once), so its total is not the game's.
+    if decision_damage_parity(forecast.get("decisions") or [], window["turn"], window.get("damage")) == "differs":
+        return ui_text("hydraForecast.turnDamageDiffers", turn=window["turn"],
+                       live=damage_text(window["damage"]), forecast=damage_text(entry.get("damage")))
     return None
 
 
@@ -313,6 +326,8 @@ class BattleForecast:
     finished_at: str | None = None
     advice: dict[str, str] | None = None
     stuck: dict[str, Any] | None = None
+    # Live turns seen when a damage-only verdict was put off for want of a damage to check.
+    awaiting_windows: int | None = None
 
 
 @dataclass(frozen=True)
@@ -390,7 +405,8 @@ class HydraForecastMonitor:
         return (current is not None and isinstance(rng, dict)
                 and current.key == (state.get("battleGeneration"), rng.get("battleSetupId"))
                 and current.status == "running" and job is not None and job.thread is not None
-                and not job.thread.is_alive())
+                and not job.thread.is_alive()
+                and (current.awaiting_windows is None or len(current.windows) > current.awaiting_windows))
 
     def observe(self, config: dict[str, Any], state: dict[str, Any], *, ipc: Any,
                 capability_memory: Any, marked_target: Callable[[dict[str, Any]], Any],
@@ -520,10 +536,12 @@ class HydraForecastMonitor:
                 atomic_write_json(folder / "capture-provenance.json", provenance)
                 atomic_write_json(folder / "strategy.json", strategy)
                 self.converter(folder, bundle / "raid_offline_probe.exe")
+                objectives = strategy.get("objectives") if isinstance(strategy.get("objectives"), dict) else {}
                 result = self.runner(bundle / "raid_offline_probe.exe", folder / "packed", strategy,
                                      team_selection=team, capability_memory=memory,
                                      cancel=job.cancel, session_factory=HydraSimulationSession,
-                                     on_decision=_keep_snapshot, engine=engine)
+                                     on_decision=_keep_snapshot, engine=engine,
+                                     early_retry=retry_is_certain(objectives.get("devourOrderRetryConditions")))
                 result["bundle"] = bundle.name
                 # The snapshots and engine rows are in the report's run file.
                 compact = {key: value for key, value in result.items() if key != "engineTurns"}
@@ -583,14 +601,30 @@ class HydraForecastMonitor:
                 self._conclude("unavailable", ui_text("hydraForecast.differs", difference=difference),
                                "live_window_differs", difference)
                 return None
-        current.result = result
         objectives = config.get("objectives", {})
         conditions = objectives.get("devourOrderRetryConditions", []) if isinstance(objectives, dict) else []
         evaluation = evaluate_conditions(conditions, result, minimum_damage(config))
+        violations = evaluation.get("violations") or []
+        if (evaluation["verdict"] == "retry" and all(item.get("cause") == "damage" for item in violations)
+                and not damage_checked(result.get("decisions") or [], current.windows)):
+            # The regroup would rest on the simulated damage alone, and no live turn has
+            # confirmed yet that the simulation counts damage as the game does.
+            if len(current.windows) < DAMAGE_CHECK_WINDOWS:
+                current.awaiting_windows = len(current.windows)
+                return None
+            self._conclude("unavailable", ui_text("hydraForecast.noLiveTurns"), "no_live_windows")
+            return None
+        current.result = result
         current.evaluation = evaluation
+        if evaluation["verdict"] not in ("retry", "continue"):
+            reason = str(evaluation.get("reason"))
+            self._conclude("unavailable", ui_text("hydraForecast.cannotJudge", reason=reason_label(reason)), reason)
+            return None
         names = _names_by_type(state)
         sequence = tuple(names.get(mark["heroTypeId"], f"英雄 {mark['heroTypeId']}") for mark in marks)
         horizon = (ui_text("hydraForecast.battleEnd") if result.get("horizon") == "battle_finished"
+                   else ui_text("hydraForecast.decidedTurn", turn=result.get("turn"))
+                   if result.get("horizon") == DECIDED_HORIZON
                    else ui_text("hydraForecast.turnLimit", turn=result.get("turn")))
         checked = len(current.windows)
         order = " → ".join(f"{index}.{name}" for index, name in enumerate(sequence, 1)) or ui_text("hydraForecast.noMarks")
@@ -618,6 +652,9 @@ class HydraForecastMonitor:
                                        condition=violation["conditionIndex"] + 1))
             if damage_violation:
                 reasons.append(ui_text("hydraForecast.damageMissed", damage=damage_note))
+            so_far = damage_so_far(result)
+            if so_far is not None:
+                reasons.append(ui_text("hydraForecast.damageSoFar", turn=result.get("turn"), damage=damage_text(so_far)))
             self._conclude("applied", ui_text("hydraForecast.retry", reasons=ui_text("forecast.separator").join(reasons)), "retry")
             if not mark_violations:
                 return ForecastRetry(
@@ -668,7 +705,11 @@ class HydraForecastMonitor:
                                  "applyTurn": mark["applyTurn"]}
                                 for mark in current.result.get("marks", [])]
             payload["horizon"] = current.result.get("horizon")
-            payload["predictedDamage"] = current.result.get("hydraDamage")
+            # A forecast ended once the regroup was certain has no whole-battle damage, only
+            # the damage up to the turn it stopped.
+            payload["predictedDamage"] = (None if current.result.get("horizon") == DECIDED_HORIZON
+                                          else current.result.get("hydraDamage"))
+            payload["damageSoFar"] = damage_so_far(current.result)
             payload["turn"] = current.result.get("turn")
             payload["elapsedSeconds"] = current.result.get("elapsedSeconds")
         if current.evaluation:

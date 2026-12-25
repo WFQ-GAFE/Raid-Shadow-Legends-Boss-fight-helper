@@ -1,0 +1,160 @@
+/* Desktop type scale and shared control geometry. */
+:root {
+  --ui-caption: 12px;
+  --ui-body: 13px;
+  --ui-name: 14px;
+  --ui-section: 15px;
+  --ui-value: 18px;
+  --ui-heading: 20px;
+  --ui-muted: #a7baca;
+  --muted: var(--ui-muted);
+  font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+html[lang="zh-CN"] { font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; }
+.dialog-content .dialog-heading { align-items: flex-start; gap: 12px; }
+.dialog-content .dialog-heading h2 { margin: 0; font-size: var(--ui-heading); line-height: 1.35; font-weight: 700; }
+.dialog-content .dialog-heading p { margin: 4px 0 0; font-size: var(--ui-caption); line-height: 1.5; color: var(--muted); }
+.dialog-heading > .icon-button { width: 34px; height: 34px; flex: none; }
+.dialog-content.early-retry-dialog { height: auto; }
+.panel-toggle strong, .section-heading > span, .rule-group-head strong { font-size: var(--ui-section); font-weight: 650; }
+.button, .team-preview-summary .button, .team-card-actions .button, .dialog-footer .button { font-size: var(--ui-body); font-weight: 600; }
+.team-preview-summary .button, .team-card-actions .button { min-height: 34px; padding: 6px 10px; }
+.team-card-actions, .team-preview-summary > div { align-items: center; gap: 8px; }
+.team-preview-summary, .team-card-note, .rule-draft-help, .rule-results-heading > small,
+.log-read-toolbar, .log-read-toolbar .button, .log-turn, .log-state-label, .log-uses,
+.decision-rows article small, .simulation-log-summary small, .simulation-log summary span,
+.simulation-metrics small, .simulation-metrics span, .devour-condition-note, .devour-forecast-toggle small,
+.hero-profile-title small, .team-preview-hero header span, .team-preview-stats small, .hero-profile-stats small,
+.team-preview-kit small, .team-preview-masteries small, .team-preview-stats em, .trial-heroes-tags .tag,
+.head-type-option small, .head-priority-row small, .devour-retry-heroes strong { font-size: var(--ui-caption); line-height: 1.45; }
+.simulation-metrics strong, .team-preview-stats strong, .hero-profile-stats strong, .tour-card summary b {
+  font-size: var(--ui-value); font-weight: 650; font-variant-numeric: tabular-nums;
+}
+.team-synced { display: inline-flex; gap: 4px; align-items: center; color: var(--teal); font-size: var(--ui-caption); }
+.team-member { position: relative; gap: 4px; }
+.team-member small { font-size: var(--ui-caption); }
+.team-position { position: absolute; top: -4px; left: -1px; display: flex; align-items: center; gap: 2px; background: #091625; border: 1px solid var(--line); border-radius: 6px; padding: 1px 4px; font-size: 10px; font-weight: 700; }
+.team-position svg { color: var(--gold); }
+.team-preview-kit { display: grid; grid-template-columns: 1.2fr 1fr 1fr 1.7fr; }
+.team-preview-kit > div { min-width: 0; }
+.team-preview-kit > div > div { gap: 10px; }
+.kit-entry { display: inline-flex; align-items: center; min-width: 0; max-width: 100%; gap: 8px; font-size: var(--ui-caption); }
+.kit-entry > span:last-child:not(.icon-badge) { overflow-wrap: anywhere; }
+.kit-entry .icon-badge { flex: none; width: 34px; height: 34px; color: var(--muted); }
+.kit-entry .icon-badge.card { width: 30px; height: 40px; }
+.kit-entry .icon-badge em { font-size: 11px; }
+
+/* No floating controls over the portrait or the name. */
+.dialog-content.team-picker-dialog { padding: 16px; gap: 10px; }
+.picker-slots .picker-slot { grid-template-columns: minmax(0, 1fr); padding: 20px 5px 6px; gap: 5px; min-height: 116px; }
+.picker-slot .picker-slot-profile { width: 100%; gap: 3px; }
+.picker-slot-profile .avatar { width: 38px; height: 38px; }
+.picker-slot-profile small { font-weight: 600; line-height: 16px; }
+.picker-slot-actions { gap: 5px; }
+.picker-body { grid-template-columns: clamp(236px, 22vw, 290px) minmax(0, 1fr); }
+.picker-body.filters-closed { grid-template-columns: minmax(0, 1fr); }
+.picker-sidebar[hidden] { display: none; }
+.picker-main { display: flex; flex-direction: column; min-width: 0; }
+.picker-main > :not(.team-picker-list) { flex: none; }
+.picker-main .team-picker-list { flex: 1 1 auto; grid-template-columns: repeat(auto-fill,minmax(244px,1fr)); }
+.picker-filter-summary { max-height: min(112px, 14vh); }
+.picker-filter-summary-heading { justify-content: flex-start; }
+.picker-filter-summary-heading .button:last-child { margin-left: auto; }
+.picker-filter-summary-heading .filter-help { display: inline-flex; cursor: help; }
+.team-picker-list .head-type-option { padding-right: 40px; }
+.team-picker-list .head-type-option strong, .head-priority-row strong, .head-type-option strong { font-size: var(--ui-body); font-weight: 650; }
+.team-picker-list .head-type-option small { font-size: var(--ui-caption); }
+.head-type-option > em, .sim-effect em, .sim-effect i { font-size: 10px; }
+.picker-apply-note small { font-size: var(--ui-caption); }
+
+/* Preserve the rule list's own scrolling and the sticky group header. */
+.rule-results-heading { gap: 6px; padding-inline: 14px; }
+.rule-results-heading > small { color: var(--muted); }
+.rule-group { grid-template-columns: minmax(0, 1fr); }
+.rule-row { min-width: 0; gap: 8px; padding: 7px 5px; min-height: 72px; }
+.rule-row > * { min-width: 0; }
+.rule-row .priority { color: var(--muted); }
+.rule-row .form-pills { width: auto; }
+.rule-row .form-pills span { font-size: 11px; padding: 2px 5px; }
+.rule-row .rule-action small, .rule-row .rule-target small, .rule-row .rule-condition small { font-size: var(--ui-caption); }
+.rule-row .rule-action strong, .rule-row .rule-target strong, .rule-row .rule-condition > span { font-size: var(--ui-body); }
+.rule-row .rule-condition > span, .rule-primary > strong, .rule-action strong, .rule-target strong,
+.daily-quest-main strong { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; white-space: normal; overflow-wrap: anywhere; line-height: 1.35; overflow: hidden; }
+.rule-action > .skill-icon { display: grid; width: 34px; height: 34px; }
+.rule-target > .avatar { width: 28px; height: 28px; flex: none; }
+.rule-row .order-preview { display: grid; gap: 3px; }
+.order-lines { white-space: pre-line; }
+.order-icons, .order-icons > span { display: flex; align-items: center; gap: 3px; }
+.order-icons { flex-wrap: wrap; }
+.order-icons > span { position: relative; }
+.order-icons i { font: 16px/1 "Segoe UI", sans-serif; color: var(--muted); }
+.order-icons .skill-icon { width: 28px; height: 28px; border-radius: 6px; }
+.order-icons b { font-size: 11px; }
+.order-icons .skill-icon + b { position: absolute; right: -2px; bottom: -3px; font-size: 10px; padding-inline: 2px; background: var(--bg); border-radius: 3px; }
+.rule-primary .target-tag { font-size: 11px; }
+.rules-panel .rules-header, .rules-header .toolbar { flex-wrap: wrap; }
+.rules-header .toolbar { flex: 0 1 auto; margin-left: auto; }
+.last-action-help { color: var(--muted); font-size: var(--ui-caption); line-height: 1.6; }
+.last-action-help summary { color: var(--teal); cursor: pointer; }
+@media (min-width: 1181px) {
+  .rule-row { grid-template-columns: 25px minmax(0,1.25fr) minmax(78px,.65fr) minmax(124px,1fr) minmax(0,1fr) minmax(0,1.55fr) 60px; }
+  .rule-row.no-forms { grid-template-columns: 25px minmax(0,1.3fr) minmax(124px,1fr) minmax(0,1fr) minmax(0,1.55fr) 60px; }
+}
+@media (min-width: 1024px) and (max-width: 1180px) {
+  .rule-row, .rule-row.no-forms { grid-template-columns: 24px minmax(0,1.25fr) minmax(128px,1fr) minmax(0,1fr) 60px; }
+  .rule-row .form-pills { display: flex; grid-row: 2; grid-column: 2; }
+  .rule-row .rule-condition { grid-column: 3 / -2; }
+  .rule-row.no-forms .rule-condition { grid-column: 2 / -2; }
+  .rule-row .rule-buttons { grid-column: 5; grid-row: 1 / span 2; }
+  .rule-row .rule-condition small { display: none; }
+  .team-preview-kit { grid-template-columns: 1fr 1fr; }
+  .rule-champion-filter button > span:not(.avatar) { max-width: 6.5em; }
+}
+.simulation-log-filters .hero-filter { gap: 5px; }
+.hero-filter button { display: inline-flex; align-items: center; gap: 5px; padding-inline: 6px; font-size: var(--ui-caption); height: 30px; }
+.sim-filter-name { max-width: 8em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log-row, .simulation-table, .decision-rows article { font-size: var(--ui-body); }
+.sim-effect em, .sim-effect i { line-height: 13px; }
+.daily-settings-body { gap: 9px; }
+.daily-rules-section { display: block; }
+.daily-rules-section > summary { cursor: pointer; margin: 0; padding: 10px; background: var(--surface-2); border-radius: 9px; list-style: none; }
+.daily-rules-section > summary::after { content: '›'; color: var(--teal); font-size: 18px; }
+.daily-rules-section[open] > summary::after { transform: rotate(90deg); }
+.daily-rules-section > .arena-rules { margin-top: 9px; }
+.arena-rule-setting > span { white-space: normal; }
+.arena-rules { align-items: start; }
+.daily-card-heading { display: flex; align-items: center; gap: 8px; }
+.daily-card-heading button { flex: 1; min-height: 28px; padding: 0; justify-content: space-between; text-align: left; background: transparent; border: none; }
+.daily-card-heading svg { color: var(--teal); flex: none; }
+.daily-card-heading [aria-expanded=false] svg { transform: rotate(-90deg); }
+.daily-card-heading input { width: 16px; height: 16px; margin: 0; cursor: pointer; }
+.daily-quest-card .section-heading { padding: 12px 12px 0; }
+.daily-quest-card .daily-quest-list { padding: 0 10px 10px; }
+.game-icon.empty { display: inline-grid; place-items: center; color: var(--muted); }
+.daily-quest-main strong { font-size: var(--ui-name); }
+.daily-plan, .daily-status { font-size: var(--ui-caption); }
+.daily-quest-progress .cell-bar { height: 5px; }
+.reward-icon.neutral { border: 1px solid var(--line); }
+.reward-item .reward-copy { flex: 1; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.reward-item .reward-copy small { flex: none; font-size: 12px; font-variant-numeric: tabular-nums; }
+.reward-item .reward-copy strong { font-size: 13px; font-weight: 600; }
+.tour-card .mini-reward { padding: 0; background: none; border: 0; }
+.mini-reward .reward-icon { width: 25px; height: 25px; border-radius: 6px; }
+.tour-row .reward-copy strong { white-space: normal; }
+.tour-next .reward-copy strong { font-size: var(--ui-caption); }
+.tour-card .tour-next, .tour-prizes { grid-template-columns: minmax(0,1fr); }
+.tour-row { grid-template-columns: minmax(48px,auto) minmax(0,1fr) auto; }
+.tour-card .tour-next .reward-copy small { color: var(--gold); }
+.rule-dialog .condition-tree-leaf { gap: 6px; padding: 7px; }
+.effect-condition-row.condition-tree-leaf { grid-template-columns: 32px minmax(0,1fr) 138px minmax(0,1.15fr) 106px 106px 85px; }
+.cooldown-condition-row.condition-tree-leaf { grid-template-columns: 32px 40px minmax(0,1fr) 40px minmax(0,1.15fr) 106px 106px 85px; }
+.condition-tree-leaf .effect-turn-field { display: grid; grid-template-rows: auto 1fr; gap: 0; padding: 1px 5px; height: 46px; }
+.condition-tree-leaf .effect-turn-field span { font-size: 11px; line-height: 16px; }
+.condition-tree-leaf .effect-turn-field input { height: 25px; padding: 0; font-size: 13px; }
+.effect-presence-toggle button, .condition-logic-select, .condition-logic-select select,
+.cooldown-condition-row .field > span, .effect-condition-heading small,
+.effect-picker > summary small, .effect-picker-option small { font-size: 12px; }
+.condition-tree-group:not(.root) { margin-left: 6px; }
+.condition-tree-children { grid-template-columns: minmax(0,1fr); }
+.form-grid .condition-tree-leaf select { min-width: 0; }
+.daily-settings-body > .simulation-warning { margin: 0; }

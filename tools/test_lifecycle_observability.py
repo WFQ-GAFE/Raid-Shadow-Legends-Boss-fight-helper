@@ -95,3 +95,64 @@ def test_preparation_details_and_ignored_result_survive_observation():
     state = next(row for row in output if row['event'] == 'lifecycle_observed')
     assert state['selection']['valid'] and state['selection']['heroTypeIds'] == [1,2,3,4,5]
     assert '987654321' not in json.dumps(output)
+
+
+def test_command_answers_and_the_agent_diagnostic_are_logged_once():
+    base = FakeIpc()
+    base.answer = {'type': 'lifecycle_ack', 'sessionId': 5, 'nonce': 9, 'action': 2, 'status': 'rejected',
+                   'reason': 'battle_context_changed', 'observedAtTick': 100, 'extra': 'dropped'}
+    base.line = 'lifecycle_free_regroup_ready_check response=0 command=0 in_progress=1'
+    base.acknowledgement = lambda: base.answer
+    base.diagnostic = lambda: base.line
+    output = []
+    ipc = ObservedIpc(base, lambda **row: output.append(row['lifecycle']))
+    assert ipc.acknowledgement() is base.answer and ipc.acknowledgement() is base.answer
+    assert output == [
+        {'event': 'command_ack', 'acknowledgement': {key: value for key, value in base.answer.items() if key != 'extra'}},
+        {'event': 'agent_diagnostic', 'message': base.line}]
+    # A skill command the agent accepted is already in the log as the command itself.
+    base.answer = {'type': 'command_ack', 'sessionId': 5, 'nonce': 10, 'status': 'submitted', 'observedAtTick': 101}
+    ipc.acknowledgement()
+    assert len(output) == 2
+    base.answer = {'type': 'command_ack', 'sessionId': 5, 'nonce': 11, 'status': 'rejected', 'reason': 'stale',
+                   'observedAtTick': 102}
+    ipc.acknowledgement()
+    assert output[-1]['event'] == 'command_ack' and output[-1]['acknowledgement']['reason'] == 'stale'
+    # The diagnostic line is logged again only when it changed; a screen change reads it too.
+    base.line = 'takeover_interrupted reason=game_pause_clicked source=mouse'
+    ipc.lifecycle()
+    assert [row['message'] for row in output if row['event'] == 'agent_diagnostic'] == [
+        'lifecycle_free_regroup_ready_check response=0 command=0 in_progress=1', base.line]
+    ipc.note_diagnostic()
+    assert sum(row['event'] == 'agent_diagnostic' for row in output) == 2
+
+
+def test_the_diagnostics_bundle_holds_the_newest_logs_and_the_facts():
+    import io
+    import os
+    import zipfile
+
+    import diagnostics_bundle
+
+    with TemporaryDirectory() as folder:
+        root = Path(folder)
+        (root / 'logs' / 'critical').mkdir(parents=True)
+        for index in range(4):
+            path = root / 'logs' / f'decisions-{index}.jsonl'
+            path.write_text(f'{{"n":{index}}}\n', encoding='utf-8')
+            os.utime(path, (1000 + index, 1000 + index))
+        (root / 'logs' / 'critical' / 'decisions-9.jsonl').write_text('{}\n', encoding='utf-8')
+        (root / 'logs' / 'desktop-lifecycle.log').write_text('started\n', encoding='utf-8')
+        forecast = root / 'cache' / 'hydra-forecast' / 'abc-1'
+        forecast.mkdir(parents=True)
+        (forecast / 'verdict.json').write_text('{"status":"applied"}', encoding='utf-8')
+        (forecast / 'forecast.json').write_text('{"big":true}', encoding='utf-8')
+        name, data = diagnostics_bundle.build(root, {'version': '1.1.7', 'agentBuildId': 7})
+        assert name.startswith('RSL-Boss-helper-diagnostics-') and name.endswith('.zip')
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            names = set(archive.namelist())
+            facts = json.loads(archive.read('facts.json'))
+        assert names == {'logs/decisions-3.jsonl', 'logs/decisions-2.jsonl', 'logs/critical/decisions-9.jsonl',
+                         'logs/desktop-lifecycle.log', 'hydra-forecast/abc-1/verdict.json', 'facts.json'}
+        assert facts['version'] == '1.1.7' and facts['agentBuildId'] == 7
+        assert {row['name'] for row in facts['files']} == names - {'facts.json'}

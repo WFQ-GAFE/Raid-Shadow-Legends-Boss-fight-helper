@@ -5,6 +5,8 @@ opened, injected, controlled, or read by these regression checks.
 """
 from __future__ import annotations
 
+from controller_manager import ControllerHub
+
 import copy
 import base64
 import gzip
@@ -250,7 +252,7 @@ def isolated_service(root: Path, preview: dict | None = None, bonuses: dict | No
     service.package_reads_inflight = set()
     service.package_team_cache = {}
     service.package_agent_sessions = {222: (456, "123")} if preview else {}
-    service.controller = SimpleNamespace(snapshot=lambda *args, **kwargs: {"running": False})
+    service.controller = ControllerHub()  # no takeover on any client
     service.processes = {}
     service.team_snapshots = TeamSnapshotStore(root / "snapshots")
     service.portable_capture_root = root / "portable-openings"
@@ -807,7 +809,9 @@ def test_package_live_reads_require_verified_idle_preparation() -> None:
         with patch("chimera_web.AgentIpc", return_value=OfflinePackageIpc()):
             assert service._package_live_read_key(222, [1, 2, 3, 4, 5, 6], "hydra") == \
                 ("123", 222, 456, "hydra", (1, 2, 3, 4, 5, 6))
-            service.controller = SimpleNamespace(snapshot=lambda *args, **kwargs: {"running": True, "bossMode": "chimera"})
+            busy = ControllerHub()  # a takeover on this client
+            busy.manager(222).preparing = True
+            service.controller = busy
             assert service._package_live_read_key(222, [1, 2, 3, 4, 5, 6], "hydra") is None
 
 

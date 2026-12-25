@@ -1,0 +1,100 @@
+.topbar { grid-template-columns: minmax(215px, .8fr) minmax(235px, 1.1fr) minmax(320px, 1.4fr); gap: 14px; padding-inline: 16px; }
+.topbar .language-switcher > span { display: none; }
+.topbar .live-badge svg { flex: none; }
+.mode-bar { grid-template-columns: minmax(0, 1fr) clamp(290px, 36vw, 460px); gap: 14px; }
+.mode-bar .mode-switcher { grid-template-columns: repeat(5, minmax(0, 176px)); gap: 7px; }
+.mode-switcher button { display: flex; gap: 8px; }
+.mode-switcher .mode-icon { flex: none; width: 29px; height: 29px; border-radius: 8px; }
+.mode-switcher .tour-trigger .mode-icon { color: var(--gold); background: rgba(228,189,105,.09); }
+.mode-switcher .tour-trigger[data-state=open] { border-color: var(--gold); }
+@media (max-width: 1100px) {
+  .mode-bar .mode-switcher { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; }
+  .mode-switcher button { padding-inline: 7px; gap: 5px; }
+  .mode-switcher .mode-icon { background: none; width: 20px; }
+  .mode-bar { gap: 10px; padding-inline: 12px; }
+  .topbar { gap: 10px; padding-inline: 12px; }
+  .topbar .live-badge { font-size: 12px; }
+  .topbar .language-switcher select { width: 116px; padding-inline: 3px; }
+}
+.dialog-content.tour-dialog { width: min(1080px, calc(100vw - 32px)); grid-template-rows: auto auto auto minmax(0, 1fr); gap: 12px; padding: 18px; }
+.dialog-content.tour-dialog.normal-dialog { width: min(780px, calc(100vw - 32px)); height: auto; max-height: 90vh; grid-template-rows: auto auto minmax(0, 1fr); }
+.normal-dialog .score-form { margin: 0; font-size: var(--ui-body); }
+.normal-dialog .score-fields { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.normal-dialog .score-fields:has(> label:nth-child(3):last-child) { grid-template-columns: repeat(3,minmax(0,1fr)); }
+.battle-goal-toggle { display: flex; gap: 7px; align-items: center; font-weight: 600; }
+.battle-goal-toggle input { accent-color: var(--teal); }
+.battle-event { background: var(--surface); color: var(--text); border: 1px solid var(--line); border-radius: 7px; min-width: 0; width: 100%; padding: 8px; }
+@media (max-width: 1300px) {
+  .mode-bar .mode-switcher button { padding-inline: 6px; gap: 5px; justify-content: center; }
+  .mode-bar .mode-switcher .mode-icon { width: 19px; height: 19px; background: none; }
+  .mode-bar .mode-switcher strong { font-size: 12px; }
+}
+.score-notice:empty { margin-top: -12px; }
+.score-notice:not(:empty), .score-form, .launch-dialog section { border-radius: 10px; padding: 12px 14px; background: rgba(71,194,177,.07); border: 1px solid var(--line); }
+.score-form { margin: 10px 14px; display: grid; gap: 10px; }
+.score-form h3, .score-form p, .launch-dialog h3, .launch-dialog p, .score-notice p { margin: 0; line-height: 1.5; }
+.score-form h3, .launch-dialog h3 { font-size: 15px; }
+.score-fields { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px; align-items: end; }
+.score-fields label, .score-notice .score-actions > div { display: grid; gap: 5px; }
+.score-fields input { background: var(--surface); color: var(--text); border: 1px solid var(--line); border-radius: 7px; min-width: 0; width: 100%; padding: 7px; }
+.score-actions, .launch-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
+.score-actions label { display: flex; align-items: center; gap: 7px; }
+.score-actions input { accent-color: var(--teal); }
+.score-actions button:last-child { margin-left: auto; }
+.score-notice small, .launch-dialog p { color: var(--muted); font-size: 13px; }
+.dialog-content.launch-dialog { width: min(530px, 90vw); height: auto; max-height: 90vh; overflow-y: auto; display: grid; gap: 16px; grid-template-rows: none; padding: 22px; }
+.launch-dialog section { display: grid; gap: 10px; }
+.launch-clients { display: grid; gap: 5px; max-height: 176px; overflow-y: auto; }
+.launch-client { display: flex; gap: 9px; align-items: center; padding: 5px; }
+.launch-client strong { flex: 1; min-width: 0; font-size: 14px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.launch-client button { padding: 6px 10px; }
+.launch-options { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.launch-options label { display: flex; gap: 6px; align-items: center; min-width: 0; padding: 7px; background: var(--surface); border-radius: 6px; font-size: 13px; }
+.launch-options input { accent-color: var(--teal); }
+.launch-options span { overflow-wrap: anywhere; }
+.launch-options small { margin-left: auto; font-size: 12px; color: var(--muted); }
+.launch-dialog .launch-warning, .score-notice [role=alert] { color: var(--gold); }
+.tour-dialog .dialog-heading h2 { margin: 0 0 4px; font-size: 20px; }
+.tour-dialog .dialog-heading p { margin: 0; color: var(--muted); font-size: 12px; }
+.tour-filters { display: flex; gap: 6px; border-bottom: 1px solid var(--line); }
+.tour-filters button { display: inline-flex; gap: 7px; align-items: center; padding: 9px 12px; color: var(--muted); border: none; border-bottom: 2px solid transparent; cursor: pointer; background: none; font-size: 13px; font-weight: 600; }
+.tour-filters button:hover { color: var(--text); }
+.tour-filters button[aria-pressed=true] { color: var(--teal); border-color: currentColor; }
+.tour-filters span { font-size: 11px; border-radius: 5px; padding: 2px 6px; background: rgba(139,177,207,.12); }
+.tour-dialog .dialog-heading { display: flex; align-items: center; gap: 10px; }
+.tour-dialog .dialog-heading > div { flex: 1; }
+.tour-dialog h2 { display: flex; gap: 9px; align-items: center; }
+.tour-dialog h2 svg, .tour-clock strong, .tour-card h3 { color: var(--gold); }
+.tour-list { min-height: 0; overflow: auto; overscroll-behavior: contain; padding-right: 5px; }
+.tour-list p, .tour-card small { color: var(--muted); font-size: 12px; }
+.tour-list [role=alert] { color: var(--danger); }
+.tour-card { margin-bottom: 9px; border: 1px solid var(--line); background: var(--surface-2); border-radius: 12px; font-size: 13px; }
+.tour-card summary { display: grid; grid-template-columns: 1.65fr .78fr .76fr 1.28fr 1.48fr 14px; align-items: center; gap: 12px; padding: 12px 14px; cursor: pointer; list-style: none; }
+.tour-solo .tour-name { grid-column: span 2; }
+.tour-card summary .tour-name { grid-template-columns: 23px minmax(0, 1fr); align-items: center; gap: 3px 5px; }
+.tour-name svg { grid-row: span 2; color: var(--gold); }
+.tour-solo .tour-name svg { color: var(--teal); }
+.tour-card .tour-name strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tour-solo .tour-tiers { grid-template-columns: 1fr; }
+.tour-dates > div:first-child { flex: 1; min-width: 160px; }
+.tour-card summary:hover, .tour-card[open] summary { background: rgba(85,211,192,.055); border-radius: 12px; }
+.tour-card summary::after { content: ''; border: solid var(--muted); border-width: 0 2px 2px 0; width: 7px; height: 7px; transform: rotate(45deg); }
+.tour-card[open] summary::after { transform: rotate(225deg); }
+.tour-card summary > div, .tour-dates > div, .tour-row > div { display: grid; gap: 5px; min-width: 0; overflow-wrap: anywhere; }
+.tour-card summary b { font: 600 18px/1.2 'Segoe UI', sans-serif; }
+.tour-card .tour-name strong { font-size: 15px; }
+.tour-active .tour-name small, .tour-card .reached { color: var(--teal); }
+.tour-meter { background: var(--bg); border-radius: 3px; height: 4px; overflow: hidden; }
+.tour-meter i { display: block; height: 100%; background: var(--teal); }
+.tour-clock { text-align: right; font-variant-numeric: tabular-nums; }
+.tour-dates { display: flex; gap: 16px 36px; flex-wrap: wrap; padding: 14px 16px; background: var(--surface); }
+.tour-tiers { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 4px 14px 14px; gap: 22px; }
+.tour-tiers h3 { font-size: 14px; margin: 12px 0; }
+.tour-row { display: grid; grid-template-columns: minmax(50px,auto) 1fr auto; align-items: center; gap: 10px; min-height: 40px; border-top: 1px solid var(--line); padding: 9px 6px; }
+.tour-row.next { background: var(--teal-dark); border-radius: 6px; }
+.tour-prizes { display: grid; gap: 4px; overflow-wrap: anywhere; }
+.tour-card p { margin: 0 14px 14px; }
+@media (max-width: 960px) {
+  .tour-tiers { grid-template-columns: 1fr; gap: 5px; }
+  .tour-card summary { gap: 8px; padding: 12px; }
+}

@@ -10,7 +10,7 @@ from ui_text import ui_text
 
 SHARED_STATE_MAGIC = 0x52434950
 SHARED_STATE_VERSION = 7
-AGENT_BUILD_ID = 2026111101
+AGENT_BUILD_ID = 2026122301
 COMMAND_VERSION = 4
 AGENT_STATE_INITIALIZING = 1
 AGENT_STATE_READY = 2
@@ -102,8 +102,8 @@ class AgentLayoutMismatch(OSError):
     """
 
 
-def reload_block_reason(status: dict[str, Any] | None) -> str | None:
-    """Hot reload only a readable agent built for this exact tool version."""
+def reload_block_reason(status: dict[str, Any] | None, unloadable: bool = False) -> str | None:
+    """A loaded module is reused only when compatible. An unload export proves no readiness."""
     if status is None:
         return "agent_status_unavailable_restart_required"
     if status.get("buildId") != AGENT_BUILD_ID or status.get("compatible") is not True:
@@ -306,6 +306,8 @@ class AgentIpc:
             last = self.header()
             if last["ready"]:
                 return last
+            if last["readyState"] == AGENT_STATE_READY and not last["hooksReady"]:
+                raise RuntimeError(ui_text("runtime.incomplete"))
             if last["readyState"] in (AGENT_STATE_FAILED, AGENT_STATE_SHUTTING_DOWN):
                 break
             time.sleep(0.05)

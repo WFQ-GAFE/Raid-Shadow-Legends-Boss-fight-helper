@@ -343,48 +343,51 @@ class ScriptedIpc(FakeIpc):
         return self.current_lifecycle
 
 
-def run_regroup_race(after_exit: dict) -> tuple[ScriptedIpc, dict | None, str]:
-    # 2026-11-11: the game left the battle on its own before action 2 reached
-    # the main thread, and the team screen came ~0.1 s after the rejection.
+def run_regroup(after_exit: dict) -> tuple[list[int], dict | None, str]:
+    # The game leaves the cancelled battle by itself; the team screen follows the battle's
+    # end by up to ~0.2 s (2026-11-11: a regroup was given up 76 ms after the battle ended).
     battle = active_lifecycle("battle", {"battle": {"context": 1001, "heroIds": HERO_IDS}})
     between = active_lifecycle("unknown", {})
     ipc = ScriptedIpc(battle)
-    acknowledgements = iter(
-        [
-            {"status": "submitted", "reason": "free_regroup_validation_started"},
-            {"status": "rejected", "reason": "battle_context_changed"},
-        ]
-    )
+    queued: list[int] = []
+
+    def queue(*args, **kwargs):
+        queued.append(kwargs["action"])
+        return {"queued": True}
 
     def acknowledge(*args, **kwargs):
-        acknowledgement = next(acknowledgements)
-        if acknowledgement["status"] == "rejected":
-            ipc.current_lifecycle = between
-            ipc.upcoming = [between] * 4 + [after_exit]
-        return acknowledgement
+        ipc.upcoming = [battle, battle, between, between, between, after_exit]
+        return {"status": "submitted", "reason": "free_regroup_validation_started"}
 
     with (
-        patch("chimera_controller.queue_lifecycle_command", return_value={"queued": True}),
+        patch("chimera_controller.queue_lifecycle_command", side_effect=queue),
         patch("chimera_controller.wait_for_command_ack", side_effect=acknowledge),
     ):
         try:
-            return ipc, submit_free_regroup(ipc, pid=1, agent=AGENT, session_id=SESSION, nonce=7), ""
+            return queued, submit_free_regroup(ipc, pid=1, agent=AGENT, session_id=SESSION, nonce=7), ""
         except RuntimeError as error:
-            return ipc, None, str(error)
+            return queued, None, str(error)
 
 
-def test_regroup_waits_for_late_team_screen() -> None:
+def test_regroup_is_one_request_then_waits_for_the_team_screen() -> None:
     team = active_lifecycle("team_selection", {"selection": {"context": 2001, "heroIds": HERO_IDS}})
-    _, acknowledgement, error = run_regroup_race(team)
-    assert error == ""
+    queued, acknowledgement, error = run_regroup(team)
+    assert error == "" and queued == [LIFECYCLE_PREPARE_FREE_REGROUP]
     assert acknowledgement and acknowledgement["reason"] == "free_regroup_validation_started"
 
 
-def test_regroup_race_still_stops_on_other_screen() -> None:
+def test_regroup_stops_when_the_game_goes_elsewhere() -> None:
     result = active_lifecycle("result", {"result": {"context": 9001}})
-    _, acknowledgement, error = run_regroup_race(result)
-    assert acknowledgement is None
-    assert "battle_context_changed" in error
+    queued, acknowledgement, error = run_regroup(result)
+    assert acknowledgement is None and queued == [LIFECYCLE_PREPARE_FREE_REGROUP]
+    assert "screen_result" in error
+    another = active_lifecycle("battle", {"battle": {"context": 3003, "heroIds": HERO_IDS}})
+    assert "screen_battle" in run_regroup(another)[2]
+    import chimera_controller
+
+    stays = active_lifecycle("unknown", {})
+    with patch.object(chimera_controller, "REGROUP_EXIT_SECONDS", 0.05):
+        assert "15" in render(run_regroup(stays)[2], "zh-CN")
 
 
 def test_refresh_selection_uses_read_only_action() -> None:
@@ -721,7 +724,8 @@ def test_hydra_devour_retry_accepts_partial_live_team() -> None:
     )
 
 
-def test_retry_budget_stops_before_mutation() -> None:
+def test_regroups_are_not_capped() -> None:
+    # 1.1.7 removed the cap; a strategy saved with one still regroups past it.
     ipc = FakeIpc(active_lifecycle("battle", {"battle": {"context": 1001}}))
     config = {
         "mode": "execute",
@@ -746,22 +750,19 @@ def test_retry_budget_stops_before_mutation() -> None:
         patch("chimera_controller.evaluate_objectives", return_value=report),
         patch("chimera_controller.free_regroup_and_retry_manual") as regroup,
     ):
-        try:
-            process_state(
-                config,
-                {"pid": 1},
-                agent=AGENT,
-                ipc=ipc,
-                session_id=SESSION,
-                execute_requested=True,
-                nonce=11,
-                runtime_state=runtime,
-            )
-        except RuntimeError as error:
-            assert "重试上限" in render(str(error), "zh-CN")
-        else:
-            raise AssertionError("retry budget was not enforced")
-    regroup.assert_not_called()
+        submitted = process_state(
+            config,
+            {"pid": 1},
+            agent=AGENT,
+            ipc=ipc,
+            session_id=SESSION,
+            execute_requested=True,
+            nonce=11,
+            runtime_state=runtime,
+        )
+    assert submitted is False
+    assert runtime["regroupRetries"] == 2
+    regroup.assert_called_once()
 
 
 def test_retry_success_updates_session_budget() -> None:

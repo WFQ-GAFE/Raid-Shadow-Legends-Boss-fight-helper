@@ -52,10 +52,13 @@ BATTLE_FORECAST_PREFIX = "battle-"
 KEEP_SIMULATIONS = 20
 # 100 runs: rare outcomes (about 1 in 20 to 100) become visible; ~10 MB per Hydra simulation.
 MAX_RUNS = 100
-# Runs at once: at most five, fewer on a smaller machine (see parallel_runs).
-MAX_PARALLEL_RUNS = 5
-# Each run is one offline engine process: about one busy core and 300-450 MB
-# (up to its 2 GB limit); two cores stay for the game and this tool.
+# Runs at once: at most eight, fewer on a smaller machine (see parallel_runs). Measured on a
+# 24-core machine with the game open: 5 at once gave 47 Hydra runs a minute, 10 gave 55 and
+# 16 gave 60, each run taking longer the more ran beside it.
+MAX_PARALLEL_RUNS = 8
+# Each run is one offline engine process: about one busy core and 600-700 MB
+# (up to its 2 GB limit); two cores stay for the game and this tool. The engines run
+# below normal priority, so a game in play keeps its cores.
 RESERVED_CORES = 2
 MEMORY_PER_RUN = 1024 ** 3
 
@@ -77,7 +80,7 @@ def _available_memory() -> int | None:
 
 
 def parallel_runs(runs: int, cores: int | None = None, available_memory: int | None = None) -> int:
-    """How many runs to simulate at once: at most five, fewer without enough cores or free memory."""
+    """How many runs to simulate at once: at most eight, fewer without enough cores or free memory."""
     cores = cores if cores is not None else (os.cpu_count() or 2)
     memory = available_memory if available_memory is not None else _available_memory()
     by_memory = MAX_PARALLEL_RUNS if memory is None else memory // MEMORY_PER_RUN
@@ -183,8 +186,8 @@ def aggregate(summaries: list[dict[str, Any]], strategy: dict[str, Any]) -> dict
     (the live takeover would have stalled there too); damage is compared only
     over runs that reached the end of the battle.
     """
-    finished = [item for item in summaries if item.get("status") in ("complete", "partial", "stuck")]
-    battle_ends = [item for item in finished if item.get("status") != "stuck"]
+    finished = [item for item in summaries if item.get("status") in ("complete", "partial", "stuck", "decided")]
+    battle_ends = [item for item in finished if item.get("status") not in ("stuck", "decided")]
     objectives = strategy.get("objectives") if isinstance(strategy.get("objectives"), dict) else {}
     mandatory = [int(item) for item in controller.configured_trial_ids(
         objectives.get("mandatoryTrials", objectives.get("mandatoryTrialIds", [])))]
@@ -704,7 +707,7 @@ class SimulationService:
                     self._update(**{key: max(progress.values())})
 
                 result = self.runner(probe, packed, strategy, seed=seed, capability_memory=memory,
-                                     cancel=self.cancel, on_progress=on_progress, **arguments)
+                                     cancel=self.cancel, on_progress=on_progress, background=True, **arguments)
                 write_run(output, index + 1, result)
                 if index == 0:
                     opening["stats"] = result.get("openingStats") or {}

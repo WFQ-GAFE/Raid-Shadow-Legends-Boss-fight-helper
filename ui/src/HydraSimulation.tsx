@@ -55,7 +55,9 @@ type RunSummary = {
   reason?: string | null
   turn?: number
   hydraTurns?: number | null
-  damage?: number
+  damage?: number | null
+  // A live opening forecast ended once the regroup was certain: its damage up to that turn.
+  damageSoFar?: number | null
   stuck?: StuckDetail | null
   // swallowed: whether the head actually swallowed the marked hero (null: no swallow data)
   marks: { markIndex: number; heroTypeId: number; applyTurn: number; swallowed?: boolean | null }[]
@@ -99,6 +101,11 @@ function HeroList({ typeIds }: { typeIds: number[] }) {
   return <span className="inline-heroes">{typeIds.map((typeId, index) => <HeroIcon key={`${typeId}-${index}`} typeId={typeId} size="xs" />)}</span>
 }
 
+// The damage of a run ended once its regroup was certain, up to that turn (it has no battle total).
+function damageSoFar(run: RunSummary): number | null {
+  return run.damage == null && typeof run.damageSoFar === 'number' ? run.damageSoFar : null
+}
+
 function violationText(lang: Lang, violation: Violation): ReactNode {
   if (violation.cause === 'damage') return translate(lang, 'hydraSim.damageBelowTheGoal', { predictedDamage: damageText(violation.predictedDamage), minimumDamage: damageText(violation.minimumDamage) })
   const who = <HeroList typeIds={[violation.actualHeroTypeId ?? 0]} />
@@ -115,7 +122,7 @@ function useFindings(aggregate: Aggregate, runs?: RunSummary[]): Finding[] {
   const lines: Finding[] = []
   if (!finished) return [{ tone: 'warn', text: t('sim.noCalculations') }]
   const samples = simulationSamples(aggregate, runs)
-  if (!samples.hasValid) lines.push({ tone: 'warn', text: t('sim.noValidSamples') })
+  if (!samples.hasValid && !samples.decided) lines.push({ tone: 'warn', text: t('sim.noValidSamples') })
   else if (samples.valid < finished) lines.push({ tone: 'warn', text: t('sim.partialCalculation') })
   if (aggregate.minimumDamage <= 0 && !aggregate.devourConditions) lines.push({ tone: 'warn', text: t('sim.noGoals') })
   const groups = new Map<string, StuckRun[]>()
@@ -408,8 +415,10 @@ function OverviewTab({ summary, onRun, onJump }: { summary: Summary; onRun: (ind
             <td>{run.seed}</td>
             <td>{run.stuck
               ? <em className="tag bad">{t('hydraSim.stoppedTurn', { turn: run.stuck.turn ?? '?' })}</em>
-              : run.status === 'complete' ? t('hydraSim.finishedTurns', { turn: run.turn ?? '?' }) : run.status === 'partial' ? t('sim.partialCalculation') : toolText(lang, run.reason ?? run.status)}</td>
-            <td>{damageText(run.damage)}</td>
+              : run.status === 'complete' ? t('hydraSim.finishedTurns', { turn: run.turn ?? '?' })
+              : run.status === 'decided' ? t('hydraSim.decidedTurn', { turn: run.turn ?? '?' })
+              : run.status === 'partial' ? t('sim.partialCalculation') : toolText(lang, run.reason ?? run.status)}</td>
+            <td>{damageSoFar(run) !== null ? t('sim.damageSoFar', { damage: damageText(damageSoFar(run)) }) : damageText(run.damage)}</td>
             <td><span className="mark-order">{run.marks.map((mark) => <HoverCard key={mark.markIndex} content={<span>{t('hydraSim.markTurn', { markIndex: mark.markIndex, applyTurn: mark.applyTurn })}{mark.swallowed === false
                 ? t('hydraSim.notSwallowedDiedFirstOr') : ''}</span>}>
               <span className={mark.swallowed === false ? 'mark-not-swallowed' : undefined}><HeroIcon typeId={mark.heroTypeId} size="xs" title={false} /></span></HoverCard>)}</span></td>
@@ -461,18 +470,25 @@ function LogTab({ summary, runIndex, setRunIndex, request, onJump }: { summary: 
   const hasGoals = minimumDamage > 0 || Boolean(summary.aggregate?.devourConditions)
   const runEnd = (item: RunSummary) => item.stuck ? t('hydraSim.stoppedTurn', { turn: item.stuck.turn ?? '?' })
     : item.status === 'complete' ? t('hydraSim.finishedTurns', { turn: item.turn ?? '?' })
+    : item.status === 'decided' ? t('hydraSim.decidedTurn', { turn: item.turn ?? '?' })
     : item.status === 'partial' ? t('sim.partialCalculation') : toolText(lang, item.reason ?? item.status)
   const verdict = (item: RunSummary) => item.verdict.verdict === 'retry' ? t('hydraSim.regroup2')
     : item.verdict.verdict === 'continue' && hasGoals && item.status === 'complete' ? t('hydraSim.continue') : ''
   const runOption = (index: number) => {
     const item = summary.runs?.find((entry) => entry.index === index)
-    return item ? [damageText(item.damage), item.stuck ? runEnd(item) : '', verdict(item)].filter(Boolean).join(' · ') : ''
+    if (!item) return ''
+    const soFar = damageSoFar(item)
+    return [item.status !== 'decided' ? damageText(item.damage) : soFar !== null ? t('sim.damageSoFar', { damage: damageText(soFar) }) : '',
+      item.stuck || item.status === 'decided' ? runEnd(item) : '',
+      item.status === 'decided' ? '' : verdict(item)].filter(Boolean).join(' · ')
   }
   const run = summary.runs?.find((item) => item.index === runIndex)
   const runFacts = run && <>
-    <span><small>{t('chimeraSim.damage')}</small>
-      <strong className={minimumDamage > 0 ? (run.damage ?? 0) >= minimumDamage ? 'good' : 'bad' : ''}>{damageText(run.damage)}</strong>
-      {minimumDamage > 0 && <small>{t('sim.damageGoal', { goal: damageText(minimumDamage) })}</small>}</span>
+    {damageSoFar(run) !== null
+      ? <span><small>{t('app.damageSoFarTurn', { turn: run.turn ?? '?' })}</small><strong>{damageText(damageSoFar(run))}</strong></span>
+      : <span><small>{t('chimeraSim.damage')}</small>
+        <strong className={minimumDamage > 0 && run.damage != null ? run.damage >= minimumDamage ? 'good' : 'bad' : ''}>{damageText(run.damage)}</strong>
+        {minimumDamage > 0 && <small>{t('sim.damageGoal', { goal: damageText(minimumDamage) })}</small>}</span>}
     <span><small>{t('chimeraSim.result')}</small><strong className={run.stuck ? 'bad' : ''}>{runEnd(run)}</strong></span>
     {verdict(run) && <span><small>{t('hydraSim.liveVerdict')}</small>
       <strong className={run.verdict.verdict === 'retry' ? 'bad' : 'good'}>{verdict(run)}</strong></span>}

@@ -11,6 +11,7 @@ read access the launcher granted its AppContainer, a moved file keeps its own.
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import threading
@@ -98,7 +99,7 @@ class EnginePrestarter:
             try:
                 probe = probe_for()
                 engine = self.start(probe, self.mode, self.parameter,
-                                    self.root / f"{int(time.time() * 1000)}-{threading.get_ident()}",
+                                    self.root / f"{int(time.time() * 1000)}-{os.getpid()}-{threading.get_ident()}",
                                     **({"fork": True} if fork else {}))
             except Exception:  # Without it the battle's engine simply starts cold.
                 return

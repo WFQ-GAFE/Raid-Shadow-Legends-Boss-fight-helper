@@ -14,7 +14,8 @@ export function heroAvatarIdentity(hero?: PortraitHero, typeId?: number) {
   return identity > 0 ? identity : undefined
 }
 
-export function HeroAvatar({ hero, typeId, name, revision, size = 'md' }: {
+export function HeroAvatar({ hero, typeId, name, revision, className, size = 'md' }: {
+  className?: string
   hero?: PortraitHero
   typeId?: number
   name?: string
@@ -43,7 +44,7 @@ export function HeroAvatar({ hero, typeId, name, revision, size = 'md' }: {
     `/hero-fallbacks/${identity}.png${version}`,
   ]
   return (
-    <span className={`avatar avatar-${size}`} aria-hidden="true">
+    <span className={className ?? `avatar avatar-${size}`} aria-hidden="true">
       {identity !== undefined && sourceIndex < sources.length ? (
         <img src={sources[sourceIndex]} alt="" loading="lazy" decoding="async"
           onError={() => setSourceIndex((current) => current === sourceIndex ? current + 1 : current)} />

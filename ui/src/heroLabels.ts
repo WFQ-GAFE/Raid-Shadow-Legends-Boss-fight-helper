@@ -6,6 +6,8 @@ import { hasMessage, translate, type Locale } from './i18n'
 // (HeroData.labels, read in the client's language) come first.
 
 export const STAT_ORDER = ['Health', 'Attack', 'Defence', 'Speed', 'Resistance', 'Accuracy', 'CriticalChance', 'CriticalDamage']
+// Display order only. The stat arrays retain the game's original indices.
+export const DISPLAY_STATS = [0, 1, 2, 3, 6, 7, 4, 5].map(index => ({ index, stat: STAT_ORDER[index] }))
 export const SCALING_KEYS = ['ATK', 'DEF', 'HP', 'SPD', 'ACC', 'RES', 'TRG_HP']
 // Special effects the champion filters offer (catalog hero.special.<key>).
 export const SPECIAL_KEYS = [

@@ -137,6 +137,25 @@ def test_the_session_stops_instead_of_repeating_a_turn() -> None:
     assert session.decide(state)["reason"] == "no_progress"
 
 
+def test_a_required_trial_past_its_last_window_is_seen_before_deciding() -> None:
+    strategy = {"executionMode": "list", "rules": [], "objectives": {"mandatoryTrialIds": [8000602]}}
+    session = ChimeraOfflinePolicySession(strategy, owns_states=True)
+
+    def state(boss_turn: int, **trial) -> dict:
+        return {"bossMode": "chimera", "chimera": {"turnCount": boss_turn},
+                "bosses": [{"id": 5, "typeId": 1, "challenges": [{"id": 8000602, "completed": False, **trial}]}]}
+
+    assert not session.mandatory_trials_impossible(state(10, lastEligibleBossTurn=50, possible=True))
+    assert session.objective_events == []
+    assert session.mandatory_trials_impossible(state(51, lastEligibleBossTurn=50, possible=False, impossible=True))
+    assert session.objective_events == [{"event": "mandatory_trials_impossible", "bossTurn": 51,
+                                         "trialIds": [8000602]}]
+    # A completed trial is never impossible; another boss mode is not judged.
+    fresh = ChimeraOfflinePolicySession(strategy)
+    assert not fresh.mandatory_trials_impossible(state(60, completed=True, lastEligibleBossTurn=50))
+    assert not fresh.mandatory_trials_impossible({"bossMode": "hydra"})
+
+
 def test_seeds_start_with_the_captured_battle_then_are_fresh() -> None:
     seeds = simulation_seeds(1987038969, 10)
     assert seeds[0] == 1987038969 and len(set(seeds)) == 10
@@ -240,10 +259,11 @@ def test_service_swaps_the_strategy_team_into_the_opening() -> None:
         assert json.loads((capture / "capture-provenance.json").read_text("utf-8"))["teamHeroIds"] == [11]
 
 
-def test_parallel_runs_are_at_most_five_and_shrink_with_the_machine() -> None:
+def test_parallel_runs_are_at_most_eight_and_shrink_with_the_machine() -> None:
     from chimera_simulation_service import parallel_runs
     gb = 1024 ** 3
-    assert parallel_runs(10, cores=24, available_memory=32 * gb) == 5
+    assert parallel_runs(10, cores=24, available_memory=32 * gb) == 8
+    assert parallel_runs(100, cores=8, available_memory=32 * gb) == 6
     assert parallel_runs(2, cores=24, available_memory=32 * gb) == 2  # never more than asked
     assert parallel_runs(10, cores=4, available_memory=32 * gb) == 2  # two cores stay for the game and tool
     assert parallel_runs(10, cores=24, available_memory=3 * gb) == 3  # about 1 GB per engine process

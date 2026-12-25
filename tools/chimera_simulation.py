@@ -23,7 +23,8 @@ from typing import Any, Callable
 
 import chimera_controller as controller
 from engine_prestart import PrestartedEngine, popen_with
-from simulation_common import battle_snapshot, decision_rule_index, opening_stats, rule_index_by_name, stuck_report, target_misses
+from simulation_common import (battle_snapshot, decision_rule_index, engine_creation_flags, engine_environment, opening_stats,
+                               repeats_engine_failure, rule_index_by_name, stuck_report, target_misses)
 
 
 SCHEMA = 1
@@ -37,6 +38,10 @@ FORM_INTERVAL = 5
 # Decisions for the same actor on the same battle turn before a run counts as
 # not progressing (e.g. rules switching a mythic form back and forth).
 MAX_SAME_TURN_DECISIONS = 6
+
+
+# The reason the engine reports when a forecast was ended once its regroup was certain.
+EARLY_STOP_REASON = "forecast_decided"
 
 
 class SimulationError(RuntimeError):
@@ -63,7 +68,8 @@ class ChimeraOfflinePolicySession:
                  capability_memory: controller.SkillCapabilityMemory | None = None,
                  static_state: dict[str, Any] | None = None,
                  team_selection: dict[str, Any] | None = None,
-                 start_selection: dict[str, Any] | None = None):
+                 start_selection: dict[str, Any] | None = None,
+                 owns_states: bool = False):
         if not isinstance(strategy, dict):
             raise ValueError("A Chimera strategy snapshot is required")
         controller.require_list_execution(strategy)
@@ -72,6 +78,10 @@ class ChimeraOfflinePolicySession:
         self.static_state = copy.deepcopy(static_state or {})
         self.team_selection = copy.deepcopy(team_selection) if team_selection else None
         self.start_selection = copy.deepcopy(start_selection) if start_selection else None
+        # A runner hands over each state it parsed: the session then works on it in
+        # place and shares the static data (read-only) instead of copying both at
+        # every decision.
+        self.owns_states = owns_states
         self.runtime_state: dict[str, Any] = {}
         self.previous: tuple[dict[str, Any], controller.Decision] | None = None
         self.objective_events: list[dict[str, Any]] = []
@@ -97,6 +107,13 @@ class ChimeraOfflinePolicySession:
         return twin
 
     def _prepare(self, supplied: dict[str, Any]) -> dict[str, Any]:
+        if self.owns_states:
+            state = supplied
+            for key, value in self.static_state.items():
+                state.setdefault(key, value)
+            if self.start_selection is not None:
+                state.setdefault("chimeraStartSelection", dict(self.start_selection))
+            return state
         state = copy.deepcopy(supplied)
         for key, value in self.static_state.items():
             state.setdefault(key, copy.deepcopy(value))
@@ -135,6 +152,20 @@ class ChimeraOfflinePolicySession:
             self._objective_seen.add("impossible")
             self.objective_events.append({"event": "mandatory_trials_impossible", "bossTurn": boss_turn,
                                           "trialIds": list(report.impossible_trial_ids)})
+
+    def mandatory_trials_impossible(self, state: dict[str, Any]) -> bool:
+        """Whether a required trial is past its last window in this state (recorded like decide does)."""
+        if not isinstance(state, dict) or state.get("bossMode") != "chimera":
+            return False
+        previous_mode = controller.ACTIVE_BOSS_MODE
+        try:
+            controller.ACTIVE_BOSS_MODE = "chimera"
+            self._record_objectives(state)
+        except Exception:
+            return False
+        finally:
+            controller.ACTIVE_BOSS_MODE = previous_mode
+        return "impossible" in self._objective_seen
 
     def _stuck(self, state: dict[str, Any], reason: str, detail: str | None) -> dict[str, Any]:
         """Where the live takeover would stall: what the hero had and why no rule fired."""
@@ -228,6 +259,7 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+@repeats_engine_failure
 def run_simulation(probe: Path, packed_input: Path, strategy: dict[str, Any], *,
                    seed: int | None = None,
                    capability_memory: controller.SkillCapabilityMemory | None = None,
@@ -237,9 +269,15 @@ def run_simulation(probe: Path, packed_input: Path, strategy: dict[str, Any], *,
                    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
                    cancel: threading.Event | None = None,
                    on_progress: Callable[[dict[str, Any]], None] | None = None,
-                   engine: PrestartedEngine | None = None) -> dict[str, Any]:
+                   engine: PrestartedEngine | None = None,
+                   stop_when_decided: bool = False,
+                   keep_result_snapshots: bool = False,
+                   background: bool = False) -> dict[str, Any]:
     """One isolated original-engine Chimera battle driven by the strategy.
-    ``engine``: one started ahead for this battle (engine_prestart), used when it fits."""
+    ``engine``: one started ahead for this battle (engine_prestart), used when it fits.
+    ``stop_when_decided`` (the live opening forecast): end the battle once a required trial
+    is past its last window; the run's status is then "decided".
+    ``background``: one of several run beside a game in play (below normal priority)."""
     started = time.monotonic()
     result: dict[str, Any] = {"schema": SCHEMA, "type": "chimera_strategy_simulation", "status": "unknown",
                               "reason": None, "requestedSeed": seed, "decisions": []}
@@ -253,7 +291,8 @@ def run_simulation(probe: Path, packed_input: Path, strategy: dict[str, Any], *,
     try:
         session = ChimeraOfflinePolicySession(
             strategy, capability_memory=copy.deepcopy(capability_memory) if capability_memory else None,
-            static_state=static_state, team_selection=team_selection, start_selection=start_selection)
+            static_state=static_state, team_selection=team_selection, start_selection=start_selection,
+            owns_states=True)
     except ValueError as error:
         result["reason"] = str(error)
         return result
@@ -261,7 +300,7 @@ def run_simulation(probe: Path, packed_input: Path, strategy: dict[str, Any], *,
     process, engine = popen_with(engine, probe, "chimera-forecast", parameter, packed_input, lambda: subprocess.Popen(
         [str(probe), "chimera-forecast", str(packed_input), parameter],
         cwd=str(probe.parent), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
+        creationflags=engine_creation_flags(background), env=engine_environment(keep_result_snapshots)))
     result["prestarted"] = engine is not None
     stderr_chunks: list[bytes] = []
     drain = threading.Thread(target=lambda: stderr_chunks.append(process.stderr.read()), daemon=True)
@@ -313,6 +352,7 @@ def run_simulation(probe: Path, packed_input: Path, strategy: dict[str, Any], *,
     watchdog.start()
     wrapper: dict[str, Any] | None = None
     decisions: list[dict[str, Any]] = result["decisions"]
+    decided_early = False
     try:
         assert process.stdout is not None and process.stdin is not None
         while True:
@@ -333,6 +373,11 @@ def run_simulation(probe: Path, packed_input: Path, strategy: dict[str, Any], *,
             if cancel is not None and cancel.is_set():
                 raise SimulationError("simulation_cancelled")
             current["sequence"] = sequence
+            if stop_when_decided and session.mandatory_trials_impossible(state):
+                decided_early = True
+                process.stdin.write(f"stop\t{sequence}\t{EARLY_STOP_REASON}\n".encode("utf-8"))
+                process.stdin.flush()
+                continue
             decision = session.decide(state)
             if "openingStats" not in result:
                 result["openingStats"] = opening_stats(state)
@@ -390,7 +435,10 @@ def run_simulation(probe: Path, packed_input: Path, strategy: dict[str, Any], *,
     if engine.get("stopReason") != "battle_finished":
         result["reason"] = engine.get("stopReason")
     last = decisions[-1] if decisions else None
-    if engine.get("stopReason") == "policy_stopped" and isinstance(last, dict) and last.get("status") == "stuck":
+    if decided_early and engine.get("stopReason") == "policy_stopped":
+        # Ended once the regroup was certain: played far enough, not stuck or broken.
+        result["status"], result["reason"], result["decidedEarly"] = "decided", None, True
+    elif engine.get("stopReason") == "policy_stopped" and isinstance(last, dict) and last.get("status") == "stuck":
         result["status"] = "stuck"
         result["reason"] = last.get("reason")
         result["stuck"] = last.get("stuck")
@@ -471,8 +519,12 @@ def summarize_run(result: dict[str, Any], strategy: dict[str, Any]) -> dict[str,
         "seed": engine.get("seed"), "capturedSeed": engine.get("capturedSeed"),
         "exact": not engine.get("seedOverridden", False),
         "status": result.get("status"), "reason": result.get("reason"),
-        "bossTurns": engine.get("bossTurns"), "damage": engine.get("damage"),
-        "bossDamageTaken": engine.get("bossDamageTaken"),
+        "bossTurns": engine.get("bossTurns"),
+        # A run ended once its regroup was certain has no whole-battle damage.
+        "damage": None if result.get("status") == "decided" else engine.get("damage"),
+        # Such a run's damage up to the Boss turn it stopped (shown as such, never as the battle's).
+        "damageSoFar": engine.get("damage") if result.get("status") == "decided" else None,
+        "bossDamageTaken": None if result.get("status") == "decided" else engine.get("bossDamageTaken"),
         "commands": engine.get("commands"),
         "stuck": result.get("stuck"),
         "reservationReleases": sum(1 for decision in decisions if decision.get("reservationReleased")),

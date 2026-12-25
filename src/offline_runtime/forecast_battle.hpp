@@ -7,11 +7,15 @@
 #include "policy_channel.hpp"
 #include "static_data_probe.hpp"
 #include "command_breakdown.hpp"
+#include "gc_pacing.hpp"
+#include "apply_profiler.hpp"
+#include "result_snapshots.hpp"
 
 #include <array>
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -30,6 +34,7 @@ inline std::string run_policy_forecast(const ManagedRuntime& model, void* static
     if (max_game_turn < 1 || max_game_turn > 1000)
         throw std::runtime_error("Game turn limit must be between 1 and 1000");
     void* domain = model.api<void* (*)()>("il2cpp_domain_get")();
+    const std::string result_snapshots = ResultSnapshots::apply(model);
     checkpoint("load_captured_battle_settings");
     void* parameters = model.allocate("SharedModel.Meta.Users", "GameParameters", true);
     for (const char* field : {"BattleSettings", "HeroSettings", "DebugSettings", "MasterySettings", "RelicSettings"})
@@ -152,6 +157,16 @@ inline std::string run_policy_forecast(const ManagedRuntime& model, void* static
     };
     record_hunger();
     record_result_hunger(start_results, -1);
+    // The marks and swallows a decision request has not carried yet: the caller may end a
+    // forecast once they already break its conditions.
+    std::size_t marks_sent = 1, swallows_sent = 1;  // after the opening bracket
+    auto fresh_events = [](const std::ostringstream& stream, std::size_t& sent) {
+        const std::string all = stream.str();
+        std::string added = sent < all.size() ? all.substr(sent) : std::string();
+        sent = all.size();
+        if (!added.empty() && added.front() == ',') added.erase(0, 1);
+        return added;
+    };
 
     checkpoint("prepare_policy_projection");
     OfflinePolicyProjection projection(model, static_data, setup);
@@ -192,6 +207,9 @@ inline std::string run_policy_forecast(const ManagedRuntime& model, void* static
     // The command bound only guards against a non-advancing simulation.
     constexpr int max_skill_commands = 20000;
     PhaseTiming timing;
+    GcPacing pacing(model);
+    std::unique_ptr<ApplyProfiler> profiler;
+    if (ApplyProfiler::wanted()) profiler = std::make_unique<ApplyProfiler>(model);
     // Damage to a head as the Hydra counter counts it (the HP it lost; shields excluded).
     CommandBreakdown breakdown(model, [&](void* head) { return projection.hydra_taken(head); });
     breakdown.observe(state);
@@ -229,7 +247,11 @@ inline std::string run_policy_forecast(const ManagedRuntime& model, void* static
                 break;
             }
             timing.lap(PhaseTiming::kDecisionState);
-            policy.send("{\"type\":\"decision_request\",\"sequence\":" + std::to_string(request) +
+            const std::string new_marks = fresh_events(result_hunger_events, marks_sent);
+            const std::string new_swallows = fresh_events(result_swallow_events, swallows_sent);
+            const std::string events = new_marks.empty() && new_swallows.empty() ? std::string() :
+                ",\"events\":{\"marks\":[" + new_marks + "],\"swallows\":[" + new_swallows + "]}";
+            policy.send("{\"type\":\"decision_request\",\"sequence\":" + std::to_string(request) + events +
                         ",\"state\":" + decision_state + "}");
             const PolicyReply reply = policy.receive(request);
             timing.lap(PhaseTiming::kPolicyWait);
@@ -283,7 +305,9 @@ inline std::string run_policy_forecast(const ManagedRuntime& model, void* static
               << ",\"rngBefore\":[" << rng_before[0] << ',' << rng_before[1] << ','
               << rng_before[2] << ',' << rng_before[3] << ']';
         timing.lap(PhaseTiming::kOther);
+        if (profiler) profiler->enter();
         void* processed = model.call(processor, "ApplyCommand", {command});
+        if (profiler) profiler->leave();
         timing.lap(PhaseTiming::kApply);
         record_result_hunger(processed, commands);
         record_hunger();
@@ -308,6 +332,8 @@ inline std::string run_policy_forecast(const ManagedRuntime& model, void* static
         dead_before = dead_after;
         ++commands;
         model.release_roots_since(root_frame);
+        timing.lap(PhaseTiming::kOther);
+        if (pacing.after_command()) timing.lap(PhaseTiming::kCollect);
     }
     turns << ']';
     hunger_events << ']';
@@ -368,6 +394,9 @@ inline std::string run_policy_forecast(const ManagedRuntime& model, void* static
            << ",\"policyRequests\":" << policy_requests
            << ",\"policyCommands\":" << policy_commands
            << ",\"phaseMs\":" << timing.json()
+           << ",\"gc\":" << pacing.json()
+           << ",\"resultSnapshots\":\"" << result_snapshots << '"'
+           << (profiler ? ",\"profile\":" + profiler->json() : std::string())
            << ",\"hydraDamage\":" << projection.hydra_damage(state)
            << ",\"policyStop\":"
            << (stopped_early ? "{\"reason\":\"" + stop_reason + "\",\"detail\":\"" + stop_detail + "\"}"

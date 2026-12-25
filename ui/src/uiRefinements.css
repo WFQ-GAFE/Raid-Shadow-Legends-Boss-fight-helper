@@ -2,7 +2,7 @@
 /* Boss row: the Chimera / Hydra tabs on the left, the strategy group of that boss on the
    right, built like the account picker; copy, import, export, rename and delete are in its menu. */
 .mode-bar { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 460px); align-items: center; gap: 16px; padding: 0 16px; border-bottom: 1px solid var(--line); background: rgba(8, 18, 30, .78); }
-.mode-bar .mode-switcher { grid-template-columns: repeat(2, minmax(150px, 240px)); justify-content: start; height: 100%; padding: 7px 0; border: 0; background: none; }
+.mode-bar .mode-switcher { grid-template-columns: repeat(2, minmax(140px, 240px)) minmax(88px, 150px); justify-content: start; height: 100%; padding: 7px 0; border: 0; background: none; }
 .strategy-picker { position: relative; min-width: 0; height: 44px; display: flex; align-items: center; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); padding-left: 13px; font-size: 14px; }
 .strategy-picker-icon { flex: 0 0 auto; color: var(--teal); }
 @media (max-height: 720px) { .mode-bar { gap: 11px; padding: 0 11px; } }
@@ -91,7 +91,6 @@ div.rule-condition.hover-anchor { display: grid; align-items: initial; }
 .log-turn { color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
 .log-state-label { color: var(--muted); font-size: 10px; }
 .hover-card { pointer-events: auto; max-height: min(60vh, 520px); overflow: auto; overscroll-behavior: contain; }
-.picker-slot-actions { opacity: 1; }
 .picker-slot-actions button, .picker-card-info { min-width: 28px; min-height: 28px; }
 .picker-card-info { opacity: 1; }
 .picker-card.replaceable > .head-type-option { opacity: 1; }
@@ -133,3 +132,7 @@ div.rule-condition.hover-anchor { display: grid; align-items: initial; }
 /* 1.1.4: what a simulation changes on its base battle (a newer rotation, another account). */
 .simulation-base > small.simulation-base-note { color: var(--text); font-size: 11px; }
 .simulation-base > small.simulation-base-note.warn { color: var(--gold); }
+
+/* Network guard in the status: gold while the account retries a battle result, teal once it is back. */
+.live-badge.net-retrying, .live-badge.net-retrying svg { color: var(--gold); }
+.live-badge.net-recovered svg { color: var(--teal); }

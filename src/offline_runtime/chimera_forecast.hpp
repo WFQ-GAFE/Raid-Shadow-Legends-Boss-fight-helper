@@ -8,6 +8,9 @@
 #include "policy_channel.hpp"
 #include "static_data_probe.hpp"
 #include "command_breakdown.hpp"
+#include "gc_pacing.hpp"
+#include "apply_profiler.hpp"
+#include "result_snapshots.hpp"
 
 #include <array>
 #include <cstring>
@@ -31,6 +34,7 @@ inline std::string run_chimera_policy_forecast(const ManagedRuntime& model, void
                                                const int* seed_override, PolicyChannel& policy,
                                                BattleCloner* prepared_cloner = nullptr) {
     void* domain = model.api<void* (*)()>("il2cpp_domain_get")();
+    const std::string result_snapshots = ResultSnapshots::apply(model);
     checkpoint("load_captured_battle_settings");
     void* parameters = model.allocate("SharedModel.Meta.Users", "GameParameters", true);
     for (const char* field : {"BattleSettings", "HeroSettings", "DebugSettings", "MasterySettings", "RelicSettings"})
@@ -130,6 +134,9 @@ inline std::string run_chimera_policy_forecast(const ManagedRuntime& model, void
     int commands = 0;
     constexpr int max_skill_commands = 20000;
     PhaseTiming timing;
+    GcPacing pacing(model);
+    std::unique_ptr<ApplyProfiler> profiler;
+    if (ApplyProfiler::wanted()) profiler = std::make_unique<ApplyProfiler>(model);
     // Damage to the Chimera as its damage statistics count it (unknown without statistics).
     CommandBreakdown breakdown(model, [&](void* unit) {
         return unit == chimera && model.get<void*>(state, "ChimeraStatisticsByMultiplier")
@@ -404,7 +411,9 @@ inline std::string run_chimera_policy_forecast(const ManagedRuntime& model, void
         effects_before.precision(15);
         if (!player_action) breakdown.append_effects(effects_before, state);
         timing.lap(PhaseTiming::kOther);
+        if (profiler) profiler->enter();
         void* processed = model.call(processor, "ApplyCommand", {command});
+        if (profiler) profiler->leave();
         timing.lap(PhaseTiming::kApply);
         const auto trials_after = read_trials();
         const auto dead_after = dead_flags();
@@ -450,6 +459,8 @@ inline std::string run_chimera_policy_forecast(const ManagedRuntime& model, void
         dead_before = dead_after;
         ++commands;
         model.release_roots_since(root_frame);
+        timing.lap(PhaseTiming::kOther);
+        if (pacing.after_command()) timing.lap(PhaseTiming::kCollect);
     }
     actions << ']';
     const bool finished = model.get<bool>(state, "BattleFinished");
@@ -520,6 +531,9 @@ inline std::string run_chimera_policy_forecast(const ManagedRuntime& model, void
            << ",\"commands\":" << commands << ",\"policyRequests\":" << policy_requests
            << ",\"policyCommands\":" << policy_commands << ",\"autoCommands\":" << auto_commands
            << ",\"phaseMs\":" << timing.json()
+           << ",\"gc\":" << pacing.json()
+           << ",\"resultSnapshots\":\"" << result_snapshots << '"'
+           << (profiler ? ",\"profile\":" + profiler->json() : std::string())
            << ",\"lookahead\":{\"probes\":" << look.probes << ",\"nestedDecisions\":" << look.nested
            << ",\"actions\":" << look.actions << ",\"sharedObjects\":" << look.shared_objects
            << ",\"copiedObjects\":" << look.copied_objects << ",\"sharedMs\":" << look.shared_ms

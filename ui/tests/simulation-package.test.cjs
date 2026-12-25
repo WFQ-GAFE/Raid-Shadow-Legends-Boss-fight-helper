@@ -21,7 +21,7 @@ const i18n = {
   hasMessage: key => key in catalogs.en,
 };
 const { simulationInputs, simulationSaveText, teamSourceOptions } = load('SimulationShared', '.tsx', {
-  './effectNames': {}, './HoverCard': {}, './TeamPreview': {}, './EffectSearch': {}, './TargetNote': {}, './i18n': i18n,
+  './HeroAvatar': {}, './effectNames': {}, './HoverCard': {}, './TeamPreview': {}, './EffectSearch': {}, './TargetNote': {}, './i18n': i18n,
 });
 const team = [101, 102, 103, 104, 105, 106];
 const capture = id => ({ id, teamHeroTypeIds: team });
@@ -86,7 +86,7 @@ test('save feedback distinguishes a complete package from saved rules with missi
 
 test('a picked trial keeps the turns of its form until it was completed', () => {
   const { trialTurnScope } = load('SimulationShared', '.tsx', {
-    './effectNames': {}, './HoverCard': {}, './TeamPreview': {}, './EffectSearch': {}, './TargetNote': {}, './i18n': i18n,
+    './HeroAvatar': {}, './effectNames': {}, './HoverCard': {}, './TeamPreview': {}, './EffectSearch': {}, './TargetNote': {}, './i18n': i18n,
   });
   // 8000609: n = 9 → Ram (form 1), trial 3, hard; 8000618: n = 18 → Lion (form 2).
   // The run's forms: Ultimate (0) between the others, as the Chimera rotates.
@@ -105,7 +105,7 @@ test('a picked trial keeps the turns of its form until it was completed', () => 
 
 test('a picked champion also sees the boss actions that reached it', () => {
   const { enemyReached } = load('SimulationShared', '.tsx', {
-    './effectNames': {}, './HoverCard': {}, './TeamPreview': {}, './EffectSearch': {}, './TargetNote': {}, './i18n': i18n,
+    './HeroAvatar': {}, './effectNames': {}, './HoverCard': {}, './TeamPreview': {}, './EffectSearch': {}, './TargetNote': {}, './i18n': i18n,
   });
   // 1, 2: the team; 10: a boss head.
   const byId = new Map([[1, { actorId: 1, heroTypeId: 101, player: true }], [2, { actorId: 2, heroTypeId: 102, player: true }],
@@ -129,7 +129,7 @@ test('a picked champion also sees the boss actions that reached it', () => {
 
 test('the action log groups strength variants of an effect and looks for buffs on the actor, debuffs on the target', () => {
   const { effectGroup, defaultScope } = load('SimulationShared', '.tsx', {
-    './effectNames': { effectName: option => option.label }, './HoverCard': {}, './TeamPreview': {}, './EffectSearch': {}, './TargetNote': {}, './i18n': i18n,
+    './HeroAvatar': {}, './effectNames': { effectName: option => option.label }, './HoverCard': {}, './TeamPreview': {}, './EffectSearch': {}, './TargetNote': {}, './i18n': i18n,
   });
   const effects = new Map([
     ['120', { token: '120', icon: 'StatusIncreaseAttack', label: '增加攻击 25%', group: '增益' }],

@@ -4,6 +4,7 @@
 #include "event_history.hpp"
 #include "battle_random_observation.hpp"
 #include "managed_capture_roots.hpp"
+#include "../offline_runtime/managed_runtime.hpp"
 
 #include <Windows.h>
 #include <MinHook.h>
@@ -20,6 +21,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -63,7 +65,7 @@ constexpr std::uint32_t kCommandFlagExecute = 1;
 
 constexpr std::uint32_t kSharedStateMagic = 0x52434950;  // RCIP
 constexpr std::uint32_t kSharedStateVersion = 7;
-constexpr std::uint64_t kAgentBuildId = 2026111101ULL;
+constexpr std::uint64_t kAgentBuildId = 2026122301ULL;
 constexpr LONG kAgentStateInitializing = 1;
 constexpr LONG kAgentStateReady = 2;
 constexpr LONG kAgentStateFailed = 3;
@@ -202,6 +204,18 @@ struct QueueCommandRequest {
 static_assert(sizeof(QueueCommandRequest) == 104);
 
 Il2CppApi g_api{};
+
+// Detours running on any thread, and agent window procedure frames on the game
+// thread: the agent frees its code only when both are back to zero (see
+// RaidChimeraAgentUnload).
+std::atomic<long> g_hook_calls{};
+std::atomic<long> g_window_proc_depth{};
+struct HookCallScope {
+    HookCallScope() { g_hook_calls.fetch_add(1, std::memory_order_acq_rel); }
+    ~HookCallScope() { g_hook_calls.fetch_sub(1, std::memory_order_acq_rel); }
+    HookCallScope(const HookCallScope&) = delete;
+    HookCallScope& operator=(const HookCallScope&) = delete;
+};
 
 std::uintptr_t capture_root_new(void* object) {
     __try {
@@ -416,6 +430,24 @@ constexpr std::uint32_t kRequestBonusesByType = 1;      // account bonuses, ids 
 constexpr std::uint32_t kRequestTeamData = 2;           // team data of these hero ids (team_data slot)
 constexpr std::uint32_t kRequestRoster = 3;             // the account's champion list (team_data slot)
 constexpr std::uint32_t kRequestSkillTypes = 4;         // static skills by skill type id (team_data slot)
+constexpr std::uint32_t kRequestQuests = 5;             // the account's periodic and advanced quests (team_data slot)
+constexpr std::uint32_t kRequestClaimQuests = 6;        // claim every ready quest reward, as "claim all" (team_data slot)
+constexpr std::uint32_t kRequestPveStages = 7;          // campaign and dungeon stage records (team_data slot)
+constexpr std::uint32_t kRequestPveOpen = 8;            // open a passed stage's team selection (team_data slot)
+constexpr std::uint32_t kRequestPveStart = 9;           // start it N times with the dialog's team (team_data slot)
+constexpr std::uint32_t kRequestArenaState = 10;        // an arena's opponent list, tokens, refresh (team_data slot)
+constexpr std::uint32_t kRequestArenaOpen = 11;         // open an arena opponent's team selection (team_data slot)
+constexpr std::uint32_t kRequestArenaStart = 12;        // start that arena battle with the dialog's team (team_data slot)
+constexpr std::uint32_t kRequestArenaRefresh = 13;      // an arena's free opponent refresh (team_data slot)
+constexpr std::uint32_t kRequestArenaUi = 14;           // a step on the arena screens: result continue, list (team_data slot)
+constexpr std::uint32_t kRequestUiState = 15;           // which screens show, for moving through them (team_data slot)
+constexpr std::uint32_t kRequestUiPress = 16;           // one button on a screen, as a click (team_data slot)
+constexpr std::uint32_t kRequestUiProbe = 17;           // what a screen offers: commands, values, children (team_data slot)
+constexpr std::uint32_t kRequestUiPoke = 18;            // one command found by a probe, as a click (team_data slot)
+constexpr std::uint32_t kRequestUiSet = 19;             // a checkbox found by a probe, ticked or unticked (team_data slot)
+constexpr std::uint32_t kRequestGlobalEvents = 20;      // solo events and tournaments with their dates (team_data slot)
+constexpr std::uint32_t kRequestNetState = 21;          // the server command queue: current and pending commands (team_data slot)
+constexpr std::uint32_t kRequestNetRetry = 22;          // resend a failed battle finish command, as the error box's retry (team_data slot)
 constexpr std::size_t kMaxRosterHeroes = 20000;
 constexpr std::uint32_t kRequestHydra = 0x100;
 struct BonusRequest {
@@ -435,6 +467,23 @@ void capture_account_bonuses(const BonusRequest& request);
 void capture_team_data(const BonusRequest& request);
 void capture_roster(const BonusRequest& request);
 void capture_skill_types(const BonusRequest& request);
+void capture_quests(const BonusRequest& request);
+void claim_quests(const BonusRequest& request);
+void capture_pve_stages(const BonusRequest& request);
+void open_pve_selection(const BonusRequest& request);
+void start_pve_battle(const BonusRequest& request);
+void capture_arena_state(const BonusRequest& request);
+void open_arena_selection(const BonusRequest& request);
+void start_arena_battle(const BonusRequest& request);
+void refresh_arena_opponents(const BonusRequest& request);
+void arena_ui_step(const BonusRequest& request);
+void capture_ui_state(const BonusRequest& request);
+void press_ui(const BonusRequest& request);
+void probe_ui(const BonusRequest& request, int mode);
+void capture_global_events(const BonusRequest& request);
+void capture_net_state(const BonusRequest& request);
+std::vector<void*> probe_view_contexts(const ManagedRuntime& model, raid::capture::ScopedManagedRoots& roots);
+std::string battle_activity_json_safe();
 std::atomic<bool> g_lifecycle_command_pending{};
 LifecycleCommandRequest g_pending_lifecycle_command{};
 SRWLOCK g_lifecycle_command_lock = SRWLOCK_INIT;
@@ -518,6 +567,69 @@ InstanceVoidMethod g_original_hydra_selection_on_enabled{};
 InstanceVoidMethod g_original_hydra_selection_on_disabled{};
 InstancePointerVoidMethod g_original_hydra_selection_refresh{};
 InstanceVoidMethod g_original_hydra_selection_start_battle_click{};
+InstanceVoidMethod g_original_pve_selection_on_enabled{};
+// GC handle of the newest plain campaign/dungeon team selection, and how many have opened.
+std::atomic<std::uintptr_t> g_pve_selection_root{};
+std::atomic<std::uint64_t> g_pve_selection_generation{};
+constexpr int kArenaClassic = 1;  // arena requests' ids[0]: Classic Arena
+constexpr int kArenaTag = 2;      // Tag Team Arena
+// The team selection base class's OnEnabled (Classic Arena has none of its own)
+// and Tag Team Arena's own; the newest arena team selection and its arena.
+InstanceVoidMethod g_original_selection_base_on_enabled{};
+InstanceVoidMethod g_original_arena3x3_selection_on_enabled{};
+std::atomic<std::uintptr_t> g_arena_selection_root{};
+std::atomic<std::uint64_t> g_arena_selection_generation{};
+std::atomic<int> g_arena_selection_mode{};
+// The arena screens the daily run steps through like a player: the newest enabled
+// instance of each (kept alive by a GC handle) and when it was enabled.
+enum UiScreen : int {
+    kUiArenaList = 0, kUiTagList, kUiArenaResult, kUiTagResult, kUiTagReward, kUiVillage, kUiBattleMenu,
+    kUiArenaMap, kUiDungeonMap, kUiDungeonStages, kUiCampaignMap, kUiCampaignHud, kUiCampaignStages,
+    kUiCampaignResult, kUiDungeonResult, kUiAscendResult, kUiPveSelection, kUiDungeonHud, kUiTagDialog,
+    kUiArenaHud, kUiVillageMain, kUiPortal, kUiMarket, kUiMessageBox, kUiSummonResult, kUiFwMap, kUiFwHud,
+    kUiFwStages, kUiFwResult, kUiFwSelection, kUiShop, kUiTavern, kUiHeroInfo, kUiVaultConfirm, kUiBuySlots,
+    kUiMixer, kUiArtifactUpgrade, kUiForge, kUiForgeCraft, kUiPrizeInfo, kUiTowerMap, kUiTowerHud,
+    kUiTowerSelection, kUiTowerResult, kUiAutoBattle, kUiBackgroundStatus, kUiAutoBattleRewards,
+    kUiBackgroundRewards, kUiScreens};
+constexpr const char* kUiScreenClasses[kUiScreens] = {
+    "ArenaDialogContext", "Arena3x3BattleTabContext", "BattleFinishArenaDialogContext",
+    "BattleFinishArena3x3DialogContext", "BattleFinishArena3x3RewardDialogContext", "VillageHUDContext",
+    "BattleModeSelectionDialogContext", "ArenaMapContext", "DungeonsMapContext", "DungeonsDialogContext",
+    "MapContext", "MapHUDContext", "StorylineRegionDialogContext", "BattleFinishStorylineDialogContext",
+    "BattleFinishDungeonDialogContext", "BattleFinishDoubleAscendDungeonDialogContext",
+    "HeroesSelectionPveDialogContext", "DungeonsMapHUDContext", "Arena3x3DialogContext", "ArenaHUDContext",
+    "VillageContext", "PortalDialogContext", "MarketContext", "MessageBoxContext", "PortalHeroInfoDialogContext",
+    "FractionWarsMapContext", "FractionWarsHUDContext", "FractionWarsDialogContext",
+    "BattleFinishFractionWarsDialogContext", "HeroesSelectionFractionWarsDialogContext",
+    // The market is a tab of the shop dialog: the dialog has the back button.
+    "ShopAggregatorDialogContext", "HeroesDevelopmentDialogContext",
+    // A market champion's page (its Get button), the game's notice on summoning to the Vault, and
+    // its offer of champion slots for a full roster (closed, never bought).
+    "HeroTypeInfoOverlayContext", "SummonToBathhouseConfirmOverlayContext", "BuyInventoryHeroesSlotsOverlayContext",
+    // The potion mixer (also the oil and extract mixers of artifacts: its RequestSource tells).
+    "OrbsMixerOverlayContext",
+    // An artifact's or accessory's Power Up screen (its upgrade button, one attempt a click).
+    "ArtifactUpgradeOverlayContext",
+    // The forge, and its Craft button (one piece a click; its OnEnabled is the craft buttons' shared
+    // one: only this class's instances are kept).
+    "ForgeDialogContext", "ForgeSingleCraftButtonContext",
+    // An item's info overlay: the forge shows the piece it crafted in it (closed with its back button).
+    "PrizeInfoOverlayContext",
+    // The Doom Tower: its map (floors, boss floors, secret rooms), HUD (difficulty, keys), team
+    // selection and result.
+    "DoomTowerMapContext", "DoomTowerHUDContext", "HeroesSelectionDoomTowerDialogContext",
+    "BattleFinishDoomTowerDialogContext",
+    // The game's multi-battle window (count, Super Raid, background battles), the background
+    // battles' status, and the rewards after a multi-battle (in front / in the background).
+    "AutoBattleSettingsOverlayContext", "BackgroundBattleStatusOverlayContext", "AutoBattleRewardListOverlayContext",
+    "BackgroundBattleRewardListOverlayContext"};
+std::atomic<std::uintptr_t> g_ui_roots[kUiScreens]{};
+std::atomic<std::uint64_t> g_ui_enabled_at[kUiScreens]{};
+InstanceVoidMethod g_original_ui_on_enabled[kUiScreens]{};
+void note_ui_screen(void* self);
+int ui_kind_of(void* self);
+bool press_command(const ManagedRuntime& model, void* context, const char* name);
+bool property_bool(const ManagedRuntime& model, void* owner, const char* field);
 InstanceInt64Getter g_original_result_total_damage{};
 InstanceInt64Getter g_original_hydra_result_total_damage{};
 InstanceInt64IntVoidMethod g_original_hydra_damage_counter_change{};
@@ -569,6 +681,7 @@ SRWLOCK g_executed_turn_lock = SRWLOCK_INIT;
 
 std::string json_escape(const std::string& value);
 void diagnostic(const std::string& message);
+std::string layout_json();
 void capture_decision_state(void* generator);
 void capture_selection_state(void* self, const char* reason,
                              void* selection_user = nullptr,
@@ -816,6 +929,7 @@ void publish_takeover_state_locked(const char* reason,
         output << ",\"inputSource\":\"" << json_escape(input_source)
                << "\"";
     }
+    output << ",\"layout\":" << layout_json();
     output << ",\"agentInstanceId\":" << g_shared_state->instance_id
            << ",\"events\":" << g_lifecycle_history.json() << '}';
     publish_shared_json(g_shared_state->lifecycle, output.str());
@@ -1053,6 +1167,112 @@ bool find_field_offset(Il2CppClass* klass, const char* primary,
         return false;
     }
     return false;
+}
+
+// The game fields this agent reads straight from memory, at a fixed place in
+// their object. A game update can move a field (it did: the battle view's Mode
+// and its validation fields moved while the numbers here stayed), and a read at
+// the old place silently returns something else. At start-up each field is
+// therefore looked up by name on its class: its place is corrected when it
+// moved, and a field that is gone makes the layout unusable, which the
+// controller refuses to take over with. `offset` starts as the place the field
+// had when this was written, so observation still works before the check ran.
+enum LayoutKey {
+    kModeProcessor, kModeGenerator, kModeActors, kModeBosses,
+    kGeneratorModeType, kGeneratorHudState, kGeneratorTurnAction, kGeneratorWaiting,
+    kGeneratorUserId, kGeneratorSelectedSkill,
+    kSkillId, kSkillLevel, kSkillCooldown, kSkillPassive, kSkillSelected, kSkillTypeId,
+    kSkillHeroTypeId, kSkillName, kSkillDescription, kSkillIcon, kSkillDefaultCooldown,
+    kSkillTargets, kSkillBlocked,
+    kContextMode, kCheckboxSelected,
+    kLayoutCount
+};
+
+struct LayoutField {
+    const char* owner;      // the class the field is looked up on, its parents included
+    const char* name;
+    const char* alternate;  // another spelling of the same field, or null
+    std::size_t offset;     // where the agent reads it
+    std::size_t expected;   // where it was when this was written
+    int state;              // 0 not checked, 1 where expected, 2 moved, 3 not found
+};
+
+LayoutField g_layout[kLayoutCount] = {
+    {"ClientBattleMode", "Processor", nullptr, 16, 16, 0},
+    {"ClientBattleMode", "_generator", nullptr, 104, 104, 0},
+    {"ClientBattleMode", "_actorsUI", nullptr, 112, 112, 0},
+    {"ClientBattleMode", "_bossesUI", nullptr, 128, 128, 0},
+    {"ClientCommandGenerator", "<ModeType>k__BackingField", "ModeType", 24, 24, 0},
+    {"ClientCommandGenerator", "<HudState>k__BackingField", "HudState", 32, 32, 0},
+    {"ClientCommandGenerator", "TurnActionGenerator", nullptr, 40, 40, 0},
+    {"ClientCommandGenerator", "IsWaitingForManualCommand", nullptr, 56, 56, 0},
+    {"ClientCommandGenerator", "_userId", nullptr, 64, 64, 0},
+    {"ClientCommandGenerator", "_selectedSkillId", nullptr, 80, 80, 0},
+    {"SkillData", "Id", nullptr, 16, 16, 0},
+    {"SkillData", "Level", nullptr, 20, 20, 0},
+    {"SkillData", "Cooldown", nullptr, 24, 24, 0},
+    {"SkillData", "IsPassive", nullptr, 28, 28, 0},
+    {"SkillData", "IsSelected", nullptr, 29, 29, 0},
+    {"SkillData", "TypeId", nullptr, 32, 32, 0},
+    {"SkillData", "HeroTypeId", nullptr, 36, 36, 0},
+    {"SkillData", "Name", nullptr, 40, 40, 0},
+    {"SkillData", "Description", nullptr, 48, 48, 0},
+    {"SkillData", "Icon", nullptr, 56, 56, 0},
+    {"SkillData", "DefaultCooldown", nullptr, 64, 64, 0},
+    {"SkillData", "Targets", nullptr, 68, 68, 0},
+    {"SkillData", "IsBlockedSkill", nullptr, 76, 76, 0},
+    // Written at 176; game 11.90 has it at 200.
+    {"ClientBattleViewContext", "Mode", nullptr, 176, 176, 0},
+    {"AutoBattleCheckboxContext", "_selected", nullptr, 80, 80, 0},
+};
+
+inline std::size_t layout(LayoutKey key) { return g_layout[key].offset; }
+
+std::atomic<bool> g_layout_ok{false};
+std::atomic<bool> g_layout_checked{false};
+
+// Looks every field up on its class. `classes` pairs each owner name with the
+// class found for it (null when the game no longer has it).
+bool resolve_layout(const std::pair<const char*, Il2CppClass*>* classes, std::size_t class_count) {
+    bool ok = true;
+    for (LayoutField& field : g_layout) {
+        Il2CppClass* klass = nullptr;
+        for (std::size_t index = 0; index < class_count; ++index) {
+            if (std::strcmp(classes[index].first, field.owner) == 0) klass = classes[index].second;
+        }
+        std::size_t found = 0;
+        if (klass && find_field_offset(klass, field.name, field.alternate, found) && found >= 16) {
+            field.state = found == field.expected ? 1 : 2;
+            field.offset = found;
+        } else {
+            field.state = 3;
+            ok = false;
+        }
+    }
+    g_layout_ok.store(ok, std::memory_order_release);
+    g_layout_checked.store(true, std::memory_order_release);
+    return ok;
+}
+
+// {"checked":true,"ok":false,"moved":["ClientBattleViewContext.Mode 176>200"],"missing":["SkillData.Icon"]}
+std::string layout_json() {
+    std::ostringstream output;
+    output << "{\"checked\":" << (g_layout_checked.load(std::memory_order_acquire) ? "true" : "false")
+           << ",\"ok\":" << (g_layout_ok.load(std::memory_order_acquire) ? "true" : "false");
+    for (int state : {2, 3}) {
+        output << (state == 2 ? ",\"moved\":[" : ",\"missing\":[");
+        bool first = true;
+        for (const LayoutField& field : g_layout) {
+            if (field.state != state) continue;
+            output << (first ? "" : ",") << '"' << field.owner << '.' << field.name;
+            if (state == 2) output << ' ' << field.expected << '>' << field.offset;
+            output << '"';
+            first = false;
+        }
+        output << ']';
+    }
+    output << '}';
+    return output.str();
 }
 
 const MethodInfo* safe_class_method(Il2CppClass* klass, const char* name, int arguments) {
@@ -1592,8 +1812,8 @@ void remember_skill_data_locked(void* skill_data) {
     std::int32_t incoming_skill_id = -1;
     std::int32_t incoming_hero_type_id = 0;
     const bool incoming_key_valid =
-        safe_read(skill_data, 16, incoming_skill_id) &&
-        safe_read(skill_data, 36, incoming_hero_type_id) &&
+        safe_read(skill_data, layout(kSkillId), incoming_skill_id) &&
+        safe_read(skill_data, layout(kSkillHeroTypeId), incoming_hero_type_id) &&
         incoming_skill_id >= 0 && incoming_hero_type_id > 0;
     std::size_t replacement = g_active_skill_data_count;
     for (std::size_t index = 0; index < g_active_skill_data_count; ++index) {
@@ -1607,8 +1827,8 @@ void remember_skill_data_locked(void* skill_data) {
         }
         std::int32_t existing_skill_id = -1;
         std::int32_t existing_hero_type_id = 0;
-        if (safe_read(existing, 16, existing_skill_id) &&
-            safe_read(existing, 36, existing_hero_type_id) &&
+        if (safe_read(existing, layout(kSkillId), existing_skill_id) &&
+            safe_read(existing, layout(kSkillHeroTypeId), existing_hero_type_id) &&
             existing_skill_id == incoming_skill_id &&
             existing_hero_type_id == incoming_hero_type_id) {
             replacement = index;
@@ -3133,7 +3353,7 @@ bool safe_call_create_manual(void* generator, std::int32_t target_id,
             return false;
         }
         *waiting_after = false;
-        safe_read(generator, 56, *waiting_after);
+        safe_read(generator, layout(kGeneratorWaiting), *waiting_after);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -3276,7 +3496,7 @@ bool read_model_boss_guard(const QueueCommandRequest& request, void* mode,
     void* processor = nullptr;
     void* context = nullptr;
     void* state = nullptr;
-    if (!safe_read(mode, 16, processor) || !processor ||
+    if (!safe_read(mode, layout(kModeProcessor), processor) || !processor ||
         !safe_read_field(processor, "<Context>k__BackingField", "Context",
                          context) ||
         !context || !safe_read_field(context, "State", nullptr, state) ||
@@ -3451,9 +3671,9 @@ bool read_command_guard(const QueueCommandRequest& request,
     void* processor = nullptr;
     void* active_generator = nullptr;
     bool waiting = false;
-    if (!safe_read(mode, 16, processor) || !processor ||
-        !safe_read(mode, 104, active_generator) || active_generator != generator ||
-        !safe_read(generator, 56, waiting) || !waiting) {
+    if (!safe_read(mode, layout(kModeProcessor), processor) || !processor ||
+        !safe_read(mode, layout(kModeGenerator), active_generator) || active_generator != generator ||
+        !safe_read(generator, layout(kGeneratorWaiting), waiting) || !waiting) {
         diagnostic("command_rejected reason=stale_or_not_waiting");
         return false;
     }
@@ -3464,12 +3684,12 @@ bool read_command_guard(const QueueCommandRequest& request,
     std::int32_t hero_type_id = 0;
     bool passive = true;
     bool blocked = true;
-    if (!safe_read(skill_data, 16, skill_id) ||
-        !safe_read(skill_data, 24, cooldown) ||
-        !safe_read(skill_data, 28, passive) ||
-        !safe_read(skill_data, 32, skill_type_id) ||
-        !safe_read(skill_data, 36, hero_type_id) ||
-        !safe_read(skill_data, 76, blocked) ||
+    if (!safe_read(skill_data, layout(kSkillId), skill_id) ||
+        !safe_read(skill_data, layout(kSkillCooldown), cooldown) ||
+        !safe_read(skill_data, layout(kSkillPassive), passive) ||
+        !safe_read(skill_data, layout(kSkillTypeId), skill_type_id) ||
+        !safe_read(skill_data, layout(kSkillHeroTypeId), hero_type_id) ||
+        !safe_read(skill_data, layout(kSkillBlocked), blocked) ||
         skill_id != request.skill_id || cooldown != 0 || passive || blocked ||
         skill_type_id != request.verified_skill_type_id) {
         diagnostic("command_rejected reason=skill_guard_changed");
@@ -3484,7 +3704,7 @@ bool read_command_guard(const QueueCommandRequest& request,
     void* actors = nullptr;
     void* bosses = nullptr;
     if (!safe_get_acceptable_targets(mode, skill_data, &acceptable_targets) ||
-        !safe_read(mode, 112, actors) || !safe_read(mode, 128, bosses)) {
+        !safe_read(mode, layout(kModeActors), actors) || !safe_read(mode, layout(kModeBosses), bosses)) {
         diagnostic("command_rejected reason=target_collections_unavailable");
         return false;
     }
@@ -3562,7 +3782,7 @@ bool validate_free_regroup_model(void* mode, LONG& validated_mode) {
     void* context = nullptr;
     void* state = nullptr;
     if (!mode || !object_derives_from(mode, "ClientBattleMode") ||
-        !safe_read(mode, 16, processor) || !processor ||
+        !safe_read(mode, layout(kModeProcessor), processor) || !processor ||
         !safe_read_field(processor, "<Context>k__BackingField", "Context",
                          context) ||
         !context || !safe_read_field(context, "State", nullptr, state) ||
@@ -3608,7 +3828,7 @@ bool validate_free_regroup_model(void* mode, LONG& validated_mode) {
     }
 
     void* bosses_dictionary = nullptr;
-    safe_read(mode, 128, bosses_dictionary);
+    safe_read(mode, layout(kModeBosses), bosses_dictionary);
     const IntDictionaryKeys bosses =
         read_int_dictionary_keys(bosses_dictionary);
     const AllianceBossIdentity identity = identify_alliance_boss(
@@ -3640,11 +3860,11 @@ bool disable_selection_auto_battle(void* context) {
     void* checkbox = nullptr;
     void* selected_property = nullptr;
     Il2CppClass* property_class = nullptr;
-    const bool checkbox_read = context && (
-        safe_read_field(context, "_autoBattleCheckbox", nullptr, checkbox) ||
-        safe_read(context, 384, checkbox));
+    // By name only: the checkbox sits at a different place in each team screen.
+    const bool checkbox_read = context &&
+        safe_read_field(context, "_autoBattleCheckbox", nullptr, checkbox);
     if (!checkbox_read || !checkbox ||
-        !safe_read(checkbox, 80, selected_property) || !selected_property ||
+        !safe_read(checkbox, layout(kCheckboxSelected), selected_property) || !selected_property ||
         !safe_read(selected_property, 0, property_class) || !property_class) {
         diagnostic("selection_auto_disable_missing_property");
         return false;
@@ -3957,39 +4177,11 @@ void drain_pending_lifecycle_command() {
                                   "free_regroup_validation_started");
             return;
         }
-        void* validation_response = nullptr;
-        void* validation_command = nullptr;
-        bool validation_in_progress = false;
-        safe_read(context, 280, validation_response);
-        safe_read(context, 296, validation_command);
-        safe_read(context, 316, validation_in_progress);
-        diagnostic("lifecycle_free_regroup_ready_check response=" +
-                   std::to_string(reinterpret_cast<std::uintptr_t>(
-                       validation_response)) +
-                   " command=" +
-                   std::to_string(reinterpret_cast<std::uintptr_t>(
-                       validation_command)) +
-                   " in_progress=" +
-                   std::to_string(validation_in_progress ? 1 : 0));
-        if (!validation_response || validation_in_progress) {
-            publish_lifecycle_ack(request, "rejected",
-                                  "free_regroup_not_prepared");
-            return;
-        }
-        diagnostic("lifecycle_free_regroup_execute nonce=" +
-                   std::to_string(request.nonce) + " boss_mode=" +
-                   std::to_string(validated_mode));
-        g_internal_action_depth.fetch_add(1, std::memory_order_acq_rel);
-        const bool invoked = safe_runtime_invoke_void(
-            execute_method, context);
-        g_internal_action_depth.fetch_sub(1, std::memory_order_acq_rel);
-        if (!invoked) {
-            publish_lifecycle_ack(request, "exception",
-                                  "free_regroup_exception");
-            return;
-        }
-        publish_lifecycle_ack(request, "submitted",
-                              "free_regroup_stop_no_restart");
+        // The game finishes the cancelled battle itself: its ProcessBattleFinish runs
+        // ExecuteCancel...BattleCmd once the server has validated the battle. A second
+        // call from here could only repeat it. (It never ran on current games anyway:
+        // the validation fields it waited for had moved.)
+        publish_lifecycle_ack(request, "rejected", "free_regroup_execute_retired");
         return;
     }
     if (request.action != kLifecycleStartBattle &&
@@ -4160,6 +4352,24 @@ void drain_pending_bonus_request() {
         if ((request.kind & 0xFF) == kRequestTeamData) capture_team_data(request);
         else if ((request.kind & 0xFF) == kRequestRoster) capture_roster(request);
         else if ((request.kind & 0xFF) == kRequestSkillTypes) capture_skill_types(request);
+        else if ((request.kind & 0xFF) == kRequestQuests) capture_quests(request);
+        else if ((request.kind & 0xFF) == kRequestClaimQuests) claim_quests(request);
+        else if ((request.kind & 0xFF) == kRequestPveStages) capture_pve_stages(request);
+        else if ((request.kind & 0xFF) == kRequestPveOpen) open_pve_selection(request);
+        else if ((request.kind & 0xFF) == kRequestPveStart) start_pve_battle(request);
+        else if ((request.kind & 0xFF) == kRequestArenaState) capture_arena_state(request);
+        else if ((request.kind & 0xFF) == kRequestArenaOpen) open_arena_selection(request);
+        else if ((request.kind & 0xFF) == kRequestArenaStart) start_arena_battle(request);
+        else if ((request.kind & 0xFF) == kRequestArenaRefresh) refresh_arena_opponents(request);
+        else if ((request.kind & 0xFF) == kRequestArenaUi) arena_ui_step(request);
+        else if ((request.kind & 0xFF) == kRequestUiState) capture_ui_state(request);
+        else if ((request.kind & 0xFF) == kRequestUiPress) press_ui(request);
+        else if ((request.kind & 0xFF) == kRequestUiProbe) probe_ui(request, 0);
+        else if ((request.kind & 0xFF) == kRequestUiPoke) probe_ui(request, 1);
+        else if ((request.kind & 0xFF) == kRequestUiSet) probe_ui(request, 2);
+        else if ((request.kind & 0xFF) == kRequestGlobalEvents) capture_global_events(request);
+        else if ((request.kind & 0xFF) == kRequestNetState) capture_net_state(request);
+        else if ((request.kind & 0xFF) == kRequestNetRetry) capture_net_state(request);
         else capture_account_bonuses(request);
     } catch (...) {
         // Optional reads must not unwind through the game's window procedure.
@@ -4168,7 +4378,25 @@ void drain_pending_bonus_request() {
             const auto kind = request.kind & 0xFF;
             const char* type = kind == kRequestTeamData ? "team_data"
                 : kind == kRequestRoster ? "roster"
-                : kind == kRequestSkillTypes ? "skill_types" : "account_bonuses";
+                : kind == kRequestSkillTypes ? "skill_types"
+                : kind == kRequestQuests ? "quests"
+                : kind == kRequestClaimQuests ? "quest_claim"
+                : kind == kRequestPveStages ? "pve_stages"
+                : kind == kRequestPveOpen ? "pve_open"
+                : kind == kRequestPveStart ? "pve_start"
+                : kind == kRequestArenaState ? "arena_state"
+                : kind == kRequestArenaOpen ? "arena_open"
+                : kind == kRequestArenaStart ? "arena_start"
+                : kind == kRequestArenaRefresh ? "arena_refresh"
+                : kind == kRequestArenaUi ? "arena_ui"
+                : kind == kRequestUiState ? "ui_state"
+                : kind == kRequestUiPress ? "ui_press"
+                : kind == kRequestUiProbe ? "ui_probe"
+                : kind == kRequestUiPoke ? "ui_poke"
+                : kind == kRequestUiSet ? "ui_set"
+                : kind == kRequestGlobalEvents ? "global_events"
+                : kind == kRequestNetState ? "net_state"
+                : kind == kRequestNetRetry ? "net_retry" : "account_bonuses";
             std::ostringstream failure;
             failure << "{\"schema\":" << (kind == kRequestTeamData ? 2 : 1)
                     << ",\"type\":\"" << type << "\",\"nonce\":" << request.nonce
@@ -4183,8 +4411,18 @@ void drain_pending_bonus_request() {
     }
 }
 
+constexpr WPARAM kUnloadWparam = 0x554E4C44;  // 'UNLD': RaidChimeraAgentUnload's game-thread half
+LRESULT unload_on_game_thread(HWND window);
+
 LRESULT CALLBACK agent_window_proc(HWND window, UINT message, WPARAM wparam,
                                    LPARAM lparam) {
+    struct Depth {
+        Depth() { g_window_proc_depth.fetch_add(1, std::memory_order_acq_rel); }
+        ~Depth() { g_window_proc_depth.fetch_sub(1, std::memory_order_acq_rel); }
+    } depth;
+    if (message == g_command_message && wparam == kUnloadWparam) {
+        return unload_on_game_thread(window);
+    }
     if (message == g_command_message) {
         void* attached_here = nullptr;
         if (!g_api.thread_current()) {
@@ -4319,15 +4557,15 @@ void capture_battle_context(void* context) {
     void* mode = nullptr;
     void* processor = nullptr;
     void* generator = nullptr;
-    safe_read(context, 176, mode);
-    safe_read(mode, 16, processor);
-    safe_read(mode, 104, generator);
+    safe_read(context, layout(kContextMode), mode);
+    safe_read(mode, layout(kModeProcessor), processor);
+    safe_read(mode, layout(kModeGenerator), generator);
     g_battle_processor.store(processor, std::memory_order_release);
     g_command_generator.store(generator, std::memory_order_release);
     g_battle_mode.store(mode, std::memory_order_release);
 
     bool waiting = false;
-    safe_read(generator, 56, waiting);
+    safe_read(generator, layout(kGeneratorWaiting), waiting);
     Il2CppClass* context_class = nullptr;
     const char* context_class_name = "";
     if (safe_read(context, 0, context_class) && context_class) {
@@ -4351,12 +4589,12 @@ void capture_generator_state(const char* event, void* generator) {
     bool waiting = false;
     std::int64_t user_id = 0;
     std::uint64_t selected_skill_raw = 0;
-    safe_read(generator, 24, mode_type);
-    safe_read(generator, 32, hud_state);
-    safe_read(generator, 40, turn_action_generator);
-    safe_read(generator, 56, waiting);
-    safe_read(generator, 64, user_id);
-    safe_read(generator, 80, selected_skill_raw);
+    safe_read(generator, layout(kGeneratorModeType), mode_type);
+    safe_read(generator, layout(kGeneratorHudState), hud_state);
+    safe_read(generator, layout(kGeneratorTurnAction), turn_action_generator);
+    safe_read(generator, layout(kGeneratorWaiting), waiting);
+    safe_read(generator, layout(kGeneratorUserId), user_id);
+    safe_read(generator, layout(kGeneratorSelectedSkill), selected_skill_raw);
 
     std::ostringstream message;
     message << event << " generator=" << generator
@@ -4372,8 +4610,8 @@ void capture_generator_state(const char* event, void* generator) {
 void capture_mode_state(const char* event, void* mode) {
     void* processor = nullptr;
     void* generator = nullptr;
-    safe_read(mode, 16, processor);
-    safe_read(mode, 104, generator);
+    safe_read(mode, layout(kModeProcessor), processor);
+    safe_read(mode, layout(kModeGenerator), generator);
     g_battle_processor.store(processor, std::memory_order_release);
     g_command_generator.store(generator, std::memory_order_release);
     g_battle_mode.store(mode, std::memory_order_release);
@@ -4397,18 +4635,18 @@ void capture_skill_data(const char* event, void* skill_data) {
     void* icon_object = nullptr;
     std::int32_t default_cooldown = 0;
     std::uint64_t targets_raw = 0;
-    safe_read(skill_data, 16, id);
-    safe_read(skill_data, 20, level);
-    safe_read(skill_data, 24, cooldown);
-    safe_read(skill_data, 28, passive);
-    safe_read(skill_data, 29, selected);
-    safe_read(skill_data, 32, type_id);
-    safe_read(skill_data, 36, hero_type_id);
-    safe_read(skill_data, 40, name_object);
-    safe_read(skill_data, 48, description_object);
-    safe_read(skill_data, 56, icon_object);
-    safe_read(skill_data, 64, default_cooldown);
-    safe_read(skill_data, 68, targets_raw);
+    safe_read(skill_data, layout(kSkillId), id);
+    safe_read(skill_data, layout(kSkillLevel), level);
+    safe_read(skill_data, layout(kSkillCooldown), cooldown);
+    safe_read(skill_data, layout(kSkillPassive), passive);
+    safe_read(skill_data, layout(kSkillSelected), selected);
+    safe_read(skill_data, layout(kSkillTypeId), type_id);
+    safe_read(skill_data, layout(kSkillHeroTypeId), hero_type_id);
+    safe_read(skill_data, layout(kSkillName), name_object);
+    safe_read(skill_data, layout(kSkillDescription), description_object);
+    safe_read(skill_data, layout(kSkillIcon), icon_object);
+    safe_read(skill_data, layout(kSkillDefaultCooldown), default_cooldown);
+    safe_read(skill_data, layout(kSkillTargets), targets_raw);
     const std::string name = il2cpp_string_utf8(name_object);
     const std::string description = il2cpp_string_utf8(description_object);
     const std::string icon = il2cpp_string_utf8(icon_object);
@@ -5416,7 +5654,7 @@ bool battle_model_objects(void* mode, void** context, void** state) {
     void* processor = nullptr;
     *context = nullptr;
     *state = nullptr;
-    return safe_read(mode, 16, processor) && processor &&
+    return safe_read(mode, layout(kModeProcessor), processor) && processor &&
            safe_read_field(processor, "<Context>k__BackingField", "Context",
                            *context) && *context &&
            safe_read_field(*context, "State", nullptr, *state) && *state;
@@ -5830,7 +6068,7 @@ ChimeraBattleMetrics read_hydra_battle_metrics(void* mode) {
     // battles are not capped at an arbitrary number of heads.  RAID 11.90
     // changed the extension's result from Fixed to whole HP (Int64).
     void* bosses_dictionary = nullptr;
-    if (!safe_read(mode, 128, bosses_dictionary)) {
+    if (!safe_read(mode, layout(kModeBosses), bosses_dictionary)) {
         return metrics;
     }
     const IntObjectDictionaryItems bosses =
@@ -6007,8 +6245,8 @@ void capture_finished_battle(void* mode) {
     if (!runtime.valid || !runtime.finished) return;
     void* actors = nullptr;
     void* bosses = nullptr;
-    const bool actors_read = safe_read(mode, 112, actors) && actors;
-    const bool bosses_read = safe_read(mode, 128, bosses) && bosses;
+    const bool actors_read = safe_read(mode, layout(kModeActors), actors) && actors;
+    const bool bosses_read = safe_read(mode, layout(kModeBosses), bosses) && bosses;
     const auto actor_items = read_int_object_dictionary(actors);
     const auto boss_items = read_int_object_dictionary(bosses);
     const auto confirmation = result_confirmation_snapshot();
@@ -6059,18 +6297,18 @@ void capture_battle_state(void* mode, void* skill_data,
     std::int32_t skill_type_id = 0;
     std::int32_t hero_type_id = 0;
     std::int32_t default_cooldown = 0;
-    safe_read(skill_data, 16, skill_id);
-    safe_read(skill_data, 20, level);
-    safe_read(skill_data, 24, cooldown);
-    safe_read(skill_data, 28, passive);
-    safe_read(skill_data, 32, skill_type_id);
-    safe_read(skill_data, 36, hero_type_id);
-    safe_read(skill_data, 64, default_cooldown);
+    safe_read(skill_data, layout(kSkillId), skill_id);
+    safe_read(skill_data, layout(kSkillLevel), level);
+    safe_read(skill_data, layout(kSkillCooldown), cooldown);
+    safe_read(skill_data, layout(kSkillPassive), passive);
+    safe_read(skill_data, layout(kSkillTypeId), skill_type_id);
+    safe_read(skill_data, layout(kSkillHeroTypeId), hero_type_id);
+    safe_read(skill_data, layout(kSkillDefaultCooldown), default_cooldown);
 
     void* generator = nullptr;
     bool waiting = false;
-    safe_read(mode, 104, generator);
-    safe_read(generator, 56, waiting);
+    safe_read(mode, layout(kModeGenerator), generator);
+    safe_read(generator, layout(kGeneratorWaiting), waiting);
 
     std::int32_t active_actor_id = 0;
     std::size_t matching_actors = 0;
@@ -6298,9 +6536,9 @@ void capture_decision_state(void* generator) {
     void* active_generator = nullptr;
     bool waiting = false;
     if (!mode || !object_derives_from(mode, "ClientBattleMode") ||
-        !safe_read(mode, 104, active_generator) ||
+        !safe_read(mode, layout(kModeGenerator), active_generator) ||
         active_generator != generator ||
-        !safe_read(generator, 56, waiting)) {
+        !safe_read(generator, layout(kGeneratorWaiting), waiting)) {
         diagnostic("decision_state_skipped reason=mode_or_generator_unavailable");
         return;
     }
@@ -6308,8 +6546,8 @@ void capture_decision_state(void* generator) {
     BattleRuntimeState runtime = read_battle_runtime_state(mode);
     void* actors_dictionary = nullptr;
     void* bosses_dictionary = nullptr;
-    safe_read(mode, 112, actors_dictionary);
-    safe_read(mode, 128, bosses_dictionary);
+    safe_read(mode, layout(kModeActors), actors_dictionary);
+    safe_read(mode, layout(kModeBosses), bosses_dictionary);
     const IntObjectDictionaryItems actors =
         read_int_object_dictionary(actors_dictionary);
     const IntObjectDictionaryItems bosses =
@@ -7466,6 +7704,4182 @@ void capture_team_data(const BonusRequest& request) {
 // preparation screen: id, type, rarity, stars, level, empowerment, power and whether
 // the champion is in the Master Vault (InStorage) or the Reserve Vault
 // (InBathhouse). Read only.
+// The account's quests as the game keeps them (read request kind 5), field by
+// field by name through IL2CPP reflection (managed_runtime.hpp, shared with the
+// offline engine): the periodic groups (daily, weekly, monthly) with each quest's
+// state, and the advanced daily quests among the opened quest states. Only
+// getters of the read-only user model are invoked.
+//   periodic: [{group, deadlineTicks, quests: [state + periodicStateId, bonusReceived]}]
+//   advanced: {milestoneId, completedThisPeriod, quests: [state]}
+//   state:    {questId, prototypeId, stateId, prizeGiven, completions: [{kind, stateId, required, collected, points}]}
+void capture_quests(const BonusRequest& request) {
+    if (!g_shared_state) return;
+    raid::capture::ScopedManagedRoots roots(capture_root_api());
+    void* user = nullptr;
+    ScopedUserReadGuard guard{user};
+    const bool acquired = roots.ready() && g_app_model_read_user_method &&
+        safe_runtime_invoke_nullable_int_none(g_app_model_read_user_method, refresh_app_model_instance(), &user) &&
+        user;
+    std::ostringstream output;
+    output << "{\"schema\":1,\"type\":\"quests\",\"nonce\":" << request.nonce
+           << ",\"observedAtTick\":" << GetTickCount64() << battle_activity_json_safe();
+    if (!acquired) {
+        output << ",\"status\":\"unavailable\",\"reason\":\"user_unavailable\"}";
+        publish_shared_json(g_shared_state->team_data, output.str());
+        return;
+    }
+    ManagedRuntime model(GetModuleHandleW(L"GameAssembly.dll"), g_api.domain_get());
+    const auto header = static_cast<std::size_t>(model.api<std::uintptr_t (*)()>("il2cpp_array_object_header_size")());
+    auto items = [&](void* list) {
+        std::vector<void*> result;
+        if (!list) return result;
+        void* array = model.get<void*>(list, "_items");
+        const int size = model.get<int>(list, "_size");
+        for (int index = 0; array && index < size && index < 2000; ++index)
+            result.push_back(*reinterpret_cast<void**>(static_cast<unsigned char*>(array) + header + index * sizeof(void*)));
+        return result;
+    };
+    auto field_names = model.api<const char* (*)(void*)>("il2cpp_field_get_name");
+    auto class_fields = model.api<void* (*)(void*, void**)>("il2cpp_class_get_fields");
+    auto field_flags = model.api<int (*)(void*)>("il2cpp_field_get_flags");
+    auto field_type = model.api<const void* (*)(void*)>("il2cpp_field_get_type");
+    auto type_kind = model.api<int (*)(const void*)>("il2cpp_type_get_type");
+    // A periodic quest's target and its second number (a grade or an artifact level).
+    auto periodic_target_json = [&](void* periodic) {
+        std::ostringstream out;
+        out << ",\"required\":" << model.get<int>(periodic, "NeedCollectPoints");
+        void* filter = model.get<void*>(periodic, "Filter");
+        for (const char* level_field : {"HeroGrade", "ArtifactLevel"}) {
+            if (!filter || !model.has_field(filter, level_field)) continue;
+            const auto value = model.get<std::array<unsigned char, 8>>(filter, level_field);
+            std::int32_t level = 0;
+            std::memcpy(&level, value.data() + 4, sizeof(level));
+            if (value[0]) out << ",\"level\":" << level;
+        }
+        return out.str();
+    };
+    // One quest condition: what it counts and how far it is.
+    auto completion_json = [&](void* completion) {
+        std::ostringstream out;
+        out << "{\"stateId\":" << model.get<int>(completion, "StateId");
+        // The one condition object that is set (ByBattle, Periodic, ByHero, ...).
+        void* iterator = nullptr;
+        while (void* field = class_fields(model.object_class(completion), &iterator)) {
+            constexpr int kStatic = 0x10;
+            constexpr int kClass = 0x12;  // IL2CPP_TYPE_CLASS
+            if ((field_flags(field) & kStatic) || type_kind(field_type(field)) != kClass) continue;
+            const char* name = field_names(field);
+            void* condition = model.get<void*>(completion, name);
+            if (!condition) continue;
+            out << ",\"kind\":\"" << json_escape(name) << '"';
+            if (model.has_field(condition, "CountRequired"))
+                out << ",\"required\":" << model.get<std::int64_t>(condition, "CountRequired");
+            if (model.has_field(condition, "CountCollected"))
+                out << ",\"collected\":" << model.get<std::int64_t>(condition, "CountCollected");
+            if (model.has_field(condition, "CurrentPoints"))
+                out << ",\"points\":" << model.get<std::int64_t>(condition, "CurrentPoints");
+            // A periodic quest's target and its second number (a grade or an artifact level).
+            void* periodic = model.has_field(condition, "QuestData") ? model.get<void*>(condition, "QuestData") : nullptr;
+            if (periodic) out << periodic_target_json(periodic);
+            break;
+        }
+        out << '}';
+        return out.str();
+    };
+    // One quest state: its completions say what the quest counts and how far it is.
+    auto state_json = [&](void* state) {
+        std::ostringstream out;
+        out << "{\"questId\":" << model.get<int>(state, "QuestId")
+            << ",\"prototypeId\":" << model.get<int>(state, "PrototypeId")
+            << ",\"stateId\":" << model.get<int>(state, "StateId")
+            << ",\"prizeGiven\":" << (model.get<bool>(state, "PrizeGiven") ? "true" : "false") << ",\"completions\":[";
+        bool first = true;
+        for (void* completion : items(model.get<void*>(state, "Completions"))) {
+            if (!completion) continue;
+            out << (first ? "" : ",") << completion_json(completion);
+            first = false;
+        }
+        out << "]}";
+        return out.str();
+    };
+    std::string periodic = "[";
+    std::string advanced = "null";
+    std::string reason;
+    // Quest states by id: a daily quest's own QuestState can be empty while the
+    // quests wrapper holds its state.
+    std::unordered_map<int, void*> opened;
+    try {
+        void* quests = model.call(user, "get_Quests");
+        void* data = quests ? model.get<void*>(quests, "QuestData") : nullptr;
+        for (void* state : items(data ? model.get<void*>(data, "OpenedStates") : nullptr))
+            if (state) opened[model.get<int>(state, "QuestId")] = state;
+    } catch (const std::exception& error) {
+        reason += std::string("opened:") + error.what() + ";";
+    }
+    // A daily quest without any state yet: its prototype and target from its static data.
+    auto unstarted_json = [&](void* quest) {
+        void* data = model.call(quest, "get_QuestStaticData");
+        const int periodic_state = model.get<int>(quest, "QuestStateId");
+        const bool done = periodic_state == 15 || periodic_state == 20;  // Completed, Closed
+        const int required = data ? model.get<int>(data, "NeedCollectPoints") : 0;
+        std::ostringstream out;
+        out << "{\"questId\":" << model.get<int>(quest, "QuestId")
+            << ",\"prototypeId\":" << (data ? model.get<int>(data, "PrototypeId") : 0)
+            << ",\"stateId\":" << (done ? 30 : 0) << ",\"prizeGiven\":false,\"started\":false"
+            << ",\"completions\":[{\"stateId\":" << (done ? 9 : 0) << ",\"kind\":\"Periodic\",\"points\":"
+            << (done ? required : 0) << (data ? periodic_target_json(data) : std::string{}) << "}]}";
+        return out.str();
+    };
+    try {
+        void* wrapper = model.call(user, "get_PeriodicQuests");
+        void* data = wrapper ? model.call(wrapper, "get_PeriodicData") : nullptr;
+        bool first_group = true;
+        for (void* group : items(data ? model.get<void*>(data, "Groups") : nullptr)) {
+            if (!group) continue;
+            int group_id = model.get<int>(group, "GroupId");
+            std::ostringstream out;
+            out << "{\"group\":" << group_id
+                << ",\"deadlineTicks\":" << (model.get<std::int64_t>(group, "DeadLine") & 0x3FFFFFFFFFFFFFFFLL) << ",\"quests\":[";
+            // The progress the game's quest tab shows: the group's completions, matched to a
+            // quest by its prototype (QuestTabContext.UpdateQuests). A quest's own state can lag.
+            std::unordered_map<int, void*> live;
+            try {
+                for (void* completion : items(model.call(wrapper, "GetQuestCompletions", {&group_id}))) {
+                    void* condition = completion && model.has_field(completion, "Periodic")
+                        ? model.get<void*>(completion, "Periodic") : nullptr;
+                    void* target = condition ? model.get<void*>(condition, "QuestData") : nullptr;
+                    if (target) live[model.get<int>(target, "PrototypeId")] = completion;
+                }
+            } catch (const std::exception& error) {
+                reason += std::string("progress:") + error.what() + ";";
+            }
+            bool first = true;
+            for (void* quest : items(model.get<void*>(group, "PeriodicQuestsData"))) {
+                if (!quest) continue;
+                void* state = model.get<void*>(quest, "QuestState");
+                if (!state) {
+                    const auto found = opened.find(model.get<int>(quest, "QuestId"));
+                    if (found != opened.end()) state = found->second;
+                }
+                void* target = model.call(quest, "get_QuestStaticData");
+                const int prototype = target ? model.get<int>(target, "PrototypeId") : 0;
+                const auto progress = live.find(prototype);
+                std::string body;
+                if (progress != live.end()) {
+                    const int periodic_state = model.get<int>(quest, "QuestStateId");
+                    const bool done = periodic_state == 15 || periodic_state == 20;  // Completed, Closed
+                    std::ostringstream row;
+                    row << "{\"questId\":" << model.get<int>(quest, "QuestId") << ",\"prototypeId\":" << prototype
+                        << ",\"stateId\":" << (state ? model.get<int>(state, "StateId") : (done ? 30 : 0))
+                        << ",\"prizeGiven\":" << (state && model.get<bool>(state, "PrizeGiven") ? "true" : "false")
+                        << ",\"progressFrom\":\"group\",\"completions\":[" << completion_json(progress->second) << "]}";
+                    body = row.str();
+                } else {
+                    body = state ? state_json(state) : unstarted_json(quest);
+                }
+                body.insert(body.size() - 1, ",\"periodicStateId\":" + std::to_string(model.get<int>(quest, "QuestStateId")) +
+                            ",\"bonusReceived\":" + (model.get<bool>(quest, "IsReceivedBonus") ? "true" : "false"));
+                out << (first ? "" : ",") << body;
+                first = false;
+            }
+            out << "]}";
+            periodic += (first_group ? "" : ",") + out.str();
+            first_group = false;
+        }
+    } catch (const std::exception& error) {
+        reason += std::string("periodic:") + error.what() + ";";
+    }
+    periodic += ']';
+    try {
+        void* wrapper = model.call(user, "get_Quests");
+        void* data = wrapper ? model.get<void*>(wrapper, "QuestData") : nullptr;
+        void* daily = data ? model.get<void*>(data, "AdvancedDailyData") : nullptr;
+        std::ostringstream out;
+        out << "{\"milestoneId\":" << (daily ? model.get<int>(daily, "MilestoneId") : -1)
+            << ",\"completedThisPeriod\":" << (daily ? model.get<int>(daily, "CompletedThisPeriodDailyQuests") : -1)
+            << ",\"milestoneSteps\":[";
+        {
+            void* steps = daily ? model.get<void*>(daily, "MilestoneTotalSteps") : nullptr;
+            void* array = steps ? model.get<void*>(steps, "_items") : nullptr;
+            const int count = steps ? model.get<int>(steps, "_size") : 0;
+            for (int index = 0; array && index < count && index < 16; ++index)
+                out << (index ? "," : "") << *reinterpret_cast<int*>(static_cast<unsigned char*>(array) + header + index * sizeof(int));
+        }
+        out << "],\"quests\":[";
+        bool first = true;
+        for (void* state : items(data ? model.get<void*>(data, "OpenedStates") : nullptr)) {
+            if (!state) continue;
+            const int prototype = model.get<int>(state, "PrototypeId");
+            if (prototype < 5360000 || prototype >= 5370000) continue;  // the advanced daily pool
+            out << (first ? "" : ",") << state_json(state);
+            first = false;
+        }
+        out << "]}";
+        advanced = out.str();
+    } catch (const std::exception& error) {
+        reason += std::string("advanced:") + error.what() + ";";
+    }
+    output << ",\"status\":\"captured\",\"periodic\":" << periodic << ",\"advanced\":" << advanced;
+    if (!reason.empty()) output << ",\"partial\":\"" << json_escape(reason) << '"';
+    output << '}';
+    publish_shared_json(g_shared_state->team_data, output.str());
+}
+
+// Claims every quest reward that is ready, as the game's own "claim all" button
+// does (QuestClaimAllButtonContext.OnClick): one CollectAllQuestsRewardsCmd with
+// the quest ids, executed on the game thread. Ready means a periodic quest
+// (daily, weekly, monthly) that is completed and whose bonus was not received,
+// or an advanced daily quest or milestone the game's own CanClaimReward accepts.
+// Nothing else is claimed and nothing is spent. Like the game, the user model is
+// read under its read guard, which is released before the command runs.
+// Request kind 6, answer in the team_data slot:
+//   {status: "submitted"|"nothing"|"unavailable", questIds, reason}
+void claim_quests(const BonusRequest& request) {
+    if (!g_shared_state) return;
+    raid::capture::ScopedManagedRoots roots(capture_root_api());
+    std::ostringstream output;
+    output << "{\"schema\":1,\"type\":\"quest_claim\",\"nonce\":" << request.nonce
+           << ",\"observedAtTick\":" << GetTickCount64();
+    auto finish = [&](const char* status, const std::string& reason) {
+        output << ",\"status\":\"" << status << '"';
+        if (!reason.empty()) output << ",\"reason\":\"" << json_escape(reason) << '"';
+        output << '}';
+        publish_shared_json(g_shared_state->team_data, output.str());
+    };
+    if (!roots.ready()) return finish("unavailable", "roots_unavailable");
+    ManagedRuntime model(GetModuleHandleW(L"GameAssembly.dll"), g_api.domain_get());
+    const auto header = static_cast<std::size_t>(model.api<std::uintptr_t (*)()>("il2cpp_array_object_header_size")());
+    auto items = [&](void* list) {
+        std::vector<void*> result;
+        if (!list) return result;
+        void* array = model.get<void*>(list, "_items");
+        const int size = model.get<int>(list, "_size");
+        for (int index = 0; array && index < size && index < 2000; ++index)
+            result.push_back(*reinterpret_cast<void**>(static_cast<unsigned char*>(array) + header + index * sizeof(void*)));
+        return result;
+    };
+    std::vector<int> ready;
+    try {
+        void* user = nullptr;
+        ScopedUserReadGuard guard{user};
+        if (!g_app_model_read_user_method ||
+            !safe_runtime_invoke_nullable_int_none(g_app_model_read_user_method, refresh_app_model_instance(), &user) ||
+            !user)
+            return finish("unavailable", "user_unavailable");
+        constexpr int kPeriodicCompleted = 15;   // PeriodicQuestStateId.Completed
+        void* periodic_wrapper = model.call(user, "get_PeriodicQuests");
+        void* data = periodic_wrapper ? model.call(periodic_wrapper, "get_PeriodicData") : nullptr;
+        for (void* group : items(data ? model.get<void*>(data, "Groups") : nullptr)) {
+            for (void* quest : items(group ? model.get<void*>(group, "PeriodicQuestsData") : nullptr)) {
+                if (quest && model.get<int>(quest, "QuestStateId") == kPeriodicCompleted &&
+                    !model.get<bool>(quest, "IsReceivedBonus"))
+                    ready.push_back(model.get<int>(quest, "QuestId"));
+            }
+        }
+        // Advanced daily quests and their milestones: completed (QuestStateId.Completed)
+        // and the prize not given, as the advanced tab's claim button and its "claim all"
+        // (AdvancedQuestsTabContext.GetClaimableQuests) offer them. QuestExtensions.
+        // CanClaimReward never accepted them (2026-12-09: finished advanced quests stayed
+        // unclaimed); it stays a second way in. Each advanced state is reported.
+        constexpr int kQuestCompleted = 30;  // QuestStateId.Completed
+        void* wrapper = model.call(user, "get_Quests");
+        void* quest_data = wrapper ? model.get<void*>(wrapper, "QuestData") : nullptr;
+        void* extensions = model.klass_anywhere("Client.ViewModel.Contextes.Quests.Extensions", "QuestExtensions");
+        void* can_claim = model.method(extensions, "CanClaimReward", 2);
+        std::ostringstream advanced;  // written out whole: a throw midway leaves no half array
+        bool first_advanced = true;
+        for (void* state : items(quest_data ? model.get<void*>(quest_data, "OpenedStates") : nullptr)) {
+            if (!state) continue;
+            const int prototype = model.get<int>(state, "PrototypeId");
+            if (prototype < 5361000 || prototype >= 5370000) continue;
+            int quest_id = model.get<int>(state, "QuestId");
+            const int state_id = model.get<int>(state, "StateId");
+            const bool given = model.get<bool>(state, "PrizeGiven");
+            bool claimable = state_id == kQuestCompleted && !given;
+            if (!claimable && !given) {
+                void* quest = model.call(wrapper, "GetQuest", {&quest_id});
+                void* allowed = quest ? model.invoke(can_claim, nullptr, {quest, user}) : nullptr;
+                claimable = allowed && model.unbox<bool>(allowed);
+            }
+            advanced << (first_advanced ? "" : ",") << '[' << prototype << ',' << state_id << ','
+                   << (given ? 1 : 0) << ',' << (claimable ? 1 : 0) << ']';
+            first_advanced = false;
+            if (claimable) ready.push_back(quest_id);
+        }
+        output << ",\"advanced\":[" << advanced.str() << ']';
+    } catch (const std::exception& error) {
+        return finish("unavailable", error.what());
+    }
+    output << ",\"questIds\":[";
+    for (std::size_t index = 0; index < ready.size(); ++index) output << (index ? "," : "") << ready[index];
+    output << ']';
+    if (ready.empty()) return finish("nothing", "");
+    struct InternalAction {
+        InternalAction() { g_internal_action_depth.fetch_add(1, std::memory_order_acq_rel); }
+        ~InternalAction() { g_internal_action_depth.fetch_sub(1, std::memory_order_acq_rel); }
+    };
+    try {
+        void* command_class = model.klass_anywhere("Client.Model.Gameplay.Quests.Commands", "CollectAllQuestsRewardsCmd");
+        void* constructor = model.method(command_class, ".ctor", 1);
+        void* ids = model.allocate(model.parameter_class(constructor, 0), true);
+        for (int quest_id : ready) model.call(ids, "Add", {&quest_id});
+        void* command = model.allocate(command_class);
+        model.invoke(constructor, command, {ids});
+        InternalAction internal;
+        model.call(command, "Execute");
+        diagnostic("quest_claim_submitted count=" + std::to_string(ready.size()));
+        finish("submitted", "");
+    } catch (const std::exception& error) {
+        finish("unavailable", error.what());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Battles on ordinary stages (campaign, dungeons) for the daily board. Three
+// requests, all on the game thread, answered in the team_data slot:
+//   7 pve_stages  the account's records for campaign and dungeon stages (read
+//                 only): passed, stars, wins, losses, last battle, energy price
+//   8 pve_open    open a passed stage's team selection the way the game's map
+//                 and replay buttons do: Routing.Open(view, State{StageId})
+//   9 pve_start   start one ordinary battle of that stage with the team the game
+//                 put in the dialog, single (never Super Raid), on the area's auto
+//                 battle. Only when the account can pay it; nothing is ever bought
+//                 or refilled. The tool starts the next battle after this one ends.
+// ---------------------------------------------------------------------------
+
+constexpr int kViewHeroesSelectionStory = 1006;     // ViewKey.HeroesSelectionDialogToStory
+constexpr int kViewHeroesSelectionDungeons = 1008;  // ViewKey.HeroesSelectionDialogToDungeons
+constexpr int kSourceDungeonsMap = 13;              // BattleRequestSourceId.DungeonsMap
+constexpr int kSourceStorylineMap = 14;             // BattleRequestSourceId.StorylineMap
+constexpr int kResourceEnergy = 1;                  // ResourceTypeId.Energy
+constexpr int kBattleFinished = 6;                  // BattleProcessingState.Finished
+constexpr int kBattleUnloading = 7;                 // BattleProcessingState.Unloading
+constexpr int kBattleStopped = 8;                   // BattleProcessingState.Stopped
+
+std::atomic<std::uint64_t> g_pve_open_generation{};
+
+struct ScopedInternalAction {
+    ScopedInternalAction() { g_internal_action_depth.fetch_add(1, std::memory_order_acq_rel); }
+    ~ScopedInternalAction() { g_internal_action_depth.fetch_sub(1, std::memory_order_acq_rel); }
+};
+
+constexpr int kResourceFortressKey = 1101;  // ResourceTypeId.DoubleAscend_FortressKey
+constexpr int kRegionFortressFirst = 211, kRegionFortressLast = 215;  // the Iron Twins' fortress (DoubleAscend)
+
+bool pve_region(int region) {
+    return (region >= 101 && region <= 112) || (region >= 201 && region <= 217) || (region >= 501 && region <= 517);
+}
+
+// Dictionary<int-sized key, TValue> slots in storage order: the key and the
+// address of the value. Freed slots (negative hash) are skipped.
+std::vector<std::pair<int, unsigned char*>> dictionary_slots(const ManagedRuntime& model, void* dictionary,
+                                                             std::size_t limit = 8192) {
+    std::vector<std::pair<int, unsigned char*>> result;
+    if (!dictionary) return result;
+    for (const char* wrapped : {"m_dictionary", "_dictionary"}) {
+        if (!model.has_field(dictionary, "_entries") && !model.has_field(dictionary, "entries") &&
+            model.has_field(dictionary, wrapped))
+            dictionary = model.get<void*>(dictionary, wrapped);
+        if (!dictionary) return result;
+    }
+    const bool modern = model.has_field(dictionary, "_entries");
+    void* entries = model.get<void*>(dictionary, modern ? "_entries" : "entries");
+    const int count = model.get<int>(dictionary, modern ? "_count" : "count");
+    if (!entries || count < 0 || static_cast<std::size_t>(count) > limit) return result;
+    void* entry_class = model.api<void* (*)(void*)>("il2cpp_class_get_element_class")(model.object_class(entries));
+    const auto size = static_cast<std::size_t>(model.api<int (*)(void*)>("il2cpp_class_array_element_size")(entry_class));
+    auto offset = [&](const char* name) -> std::size_t {
+        void* field = model.api<void* (*)(void*, const char*)>("il2cpp_class_get_field_from_name")(entry_class, name);
+        if (!field) throw std::runtime_error(std::string("Dictionary entry has no ") + name);
+        return model.api<std::size_t (*)(void*)>("il2cpp_field_get_offset")(field) - 16;
+    };
+    const std::size_t hash = offset("hashCode"), key = offset("key"), value = offset("value");
+    const auto length = model.api<std::uintptr_t (*)(void*)>("il2cpp_array_length")(entries);
+    const auto header = static_cast<std::size_t>(model.api<std::uintptr_t (*)()>("il2cpp_array_object_header_size")());
+    auto* data = static_cast<unsigned char*>(entries) + header;
+    for (std::size_t i = 0; i < static_cast<std::size_t>(count) && i < length; ++i) {
+        auto* entry = data + i * size;
+        if (*reinterpret_cast<int*>(entry + hash) < 0) continue;
+        result.emplace_back(*reinterpret_cast<int*>(entry + key), entry + value);
+    }
+    return result;
+}
+
+// Whether a battle is being fought: the app is in its battle state and the
+// battle has not reached its result screen or the way out.
+struct BattleActivity {
+    bool battle_scene{};
+    int processing{-1};
+    bool active() const {
+        return battle_scene && processing != kBattleFinished && processing != kBattleUnloading &&
+               processing != kBattleStopped;
+    }
+};
+
+BattleActivity read_battle_activity(const ManagedRuntime& model) {
+    BattleActivity result;
+    void* app = refresh_app_model_instance();
+    if (!app) throw std::runtime_error("app_model_unavailable");
+    void* scene = model.call(app, "get_IsBattleState");
+    result.battle_scene = scene && model.unbox<bool>(scene);
+    void* notifier = model.get<void*>(app, "BattleStateNotifier");
+    result.processing = notifier ? model.get<int>(notifier, "<State>k__BackingField") : -1;
+    return result;
+}
+
+std::string battle_activity_json(const BattleActivity& battle) {
+    std::ostringstream out;
+    out << ",\"battle\":{\"active\":" << (battle.active() ? "true" : "false")
+        << ",\"scene\":" << (battle.battle_scene ? "true" : "false") << ",\"state\":" << battle.processing << '}';
+    return out.str();
+}
+
+// The battle part of the quests read: the daily board waits on it.
+std::string battle_activity_json_safe() {
+    try {
+        ManagedRuntime model(GetModuleHandleW(L"GameAssembly.dll"), g_api.domain_get());
+        return battle_activity_json(read_battle_activity(model));
+    } catch (...) {
+        return {};
+    }
+}
+
+void capture_pve_stages(const BonusRequest& request) {
+    if (!g_shared_state) return;
+    raid::capture::ScopedManagedRoots roots(capture_root_api());
+    std::ostringstream output;
+    output << "{\"schema\":1,\"type\":\"pve_stages\",\"nonce\":" << request.nonce
+           << ",\"observedAtTick\":" << GetTickCount64();
+    auto finish = [&](const char* status, const std::string& reason) {
+        output << ",\"status\":\"" << status << '"';
+        if (!reason.empty()) output << ",\"reason\":\"" << json_escape(reason) << '"';
+        output << '}';
+        publish_shared_json(g_shared_state->team_data, output.str());
+    };
+    if (!roots.ready()) return finish("unavailable", "roots_unavailable");
+    ManagedRuntime model(GetModuleHandleW(L"GameAssembly.dll"), g_api.domain_get());
+    std::ostringstream stages;
+    int count = 0;
+    std::map<int, void*> crypts;  // Faction Wars regions met, asked whether they are open today below
+    try {
+        output << battle_activity_json(read_battle_activity(model));
+        void* app = refresh_app_model_instance();
+        void* static_data = app ? model.call(app, "get_StaticData") : nullptr;
+        void* stage_data = static_data ? model.get<void*>(static_data, "StageData") : nullptr;
+        if (!stage_data) return finish("unavailable", "static_data_unavailable");
+        std::unordered_map<int, void*> by_id;
+        for (const auto& [id, slot] : dictionary_slots(model, model.get<void*>(stage_data, "StagesById"), 50000))
+            by_id[id] = *reinterpret_cast<void**>(slot);
+        void* user = nullptr;
+        ScopedUserReadGuard guard{user};
+        if (!g_app_model_read_user_method ||
+            !safe_runtime_invoke_nullable_int_none(g_app_model_read_user_method, app, &user) || !user)
+            return finish("unavailable", "user_unavailable");
+        void* account = model.call(user, "get_Account");
+        int energy_type = kResourceEnergy;
+        void* energy = account ? model.call(account, "ResourceCount", {&energy_type}) : nullptr;
+        output << ",\"energy\":" << (energy ? static_cast<long long>(model.unbox<double>(energy)) : -1);
+        output << ",\"keys\":{";
+        for (int key = 501, listed = 0; key <= 518; ++key) {
+            if (key == 518) key = kResourceFortressKey;  // the Iron Twins' keys after the crypts'
+            void* held = account ? model.call(account, "ResourceCount", {&key}) : nullptr;
+            if (!held) continue;
+            output << (listed++ ? "," : "") << '"' << key << "\":" << static_cast<long long>(model.unbox<double>(held));
+        }
+        output << '}';
+        void* wrapper = model.call(user, "get_Stages");
+        void* results = wrapper ? model.call(wrapper, "get_BattleResultsByStageId") : nullptr;
+        // Closed today by its open days (the keeps' and the Iron Twins' daily affinity): the game's
+        // own test, the one the Start button refuses with (live 2026-12-14: the fortress quest picked
+        // the affinity played last, closed that day). Asked once a region; unread: open.
+        void* locked_by_day = nullptr;
+        try {
+            void* extensions = model.klass_anywhere("Client.ViewModel.Contextes.Extensions", "RegionExtensions");
+            locked_by_day = extensions ? model.method(extensions, "IsLockedByOpenDay", 2) : nullptr;
+        } catch (const std::exception&) {
+            locked_by_day = nullptr;
+        }
+        std::map<int, bool> closed_regions;
+        for (const auto& [stage_id, slot] : dictionary_slots(model, results)) {
+            void* stats = *reinterpret_cast<void**>(slot);
+            const auto found = by_id.find(stage_id);
+            if (!stats || found == by_id.end() || !found->second) continue;
+            void* stage = found->second;
+            void* region_object = model.call(stage, "get_Region");
+            const int region = region_object ? model.get<int>(region_object, "Id") : 0;
+            if (!pve_region(region)) continue;
+            if (region >= 501 && region_object && !crypts.count(region) && roots.keep(region_object))
+                crypts[region] = region_object;
+            int wins = 0, losses = 0;
+            for (const auto& [result, value] : dictionary_slots(model, model.get<void*>(stats, "BattleResults"), 16)) {
+                if (result == 1) wins = *reinterpret_cast<int*>(value);        // BattleResultType.Victory
+                else if (result == 2) losses = *reinterpret_cast<int*>(value);  // BattleResultType.Defeat
+            }
+            void* condition = model.get<void*>(stage, "StartCondition");
+            void* price = condition ? model.get<void*>(condition, "StartPrice") : nullptr;
+            void* price_energy = price ? model.call(price, "GetResource", {&energy_type}) : nullptr;
+            // A crypt's key resource is its region id; the Iron Twins' fortress takes fortress keys.
+            int key_type = region >= 501 ? region : kResourceFortressKey;
+            const bool keyed = region >= 501 || (region >= kRegionFortressFirst && region <= kRegionFortressLast);
+            void* price_keys = price && keyed ? model.call(price, "GetResource", {&key_type}) : nullptr;
+            // A crypt's (and the fortress's) keys are the stage's finish price, paid for a won battle
+            // only (live 2026-12-14: StartPrice holds none; the crypt list shows 1..4 keys a battle by
+            // stage number; the fortress quest counted one key a battle while its price read 0).
+            void* finish = condition && keyed ? model.get<void*>(condition, "FinishPrice") : nullptr;
+            void* finish_keys = finish ? model.call(finish, "GetResource", {&key_type}) : nullptr;
+            const long long keys_price = (price_keys ? static_cast<long long>(model.unbox<double>(price_keys)) : 0) +
+                                         (finish_keys ? static_cast<long long>(model.unbox<double>(finish_keys)) : 0);
+            int id = stage_id;
+            void* climb = model.call(wrapper, "GetAutoClimbModeForStageWith", {&id});
+            const auto last = model.get<std::uint64_t>(stats, "LastBattleTime") & 0x3FFFFFFFFFFFFFFFULL;
+            bool closed = false;
+            if (region >= 201 && region < 501 && locked_by_day && region_object) {  // dungeons and the fortress
+                auto known = closed_regions.find(region);
+                if (known == closed_regions.end()) {
+                    bool locked = false;
+                    try {
+                        void* answer = model.invoke(locked_by_day, nullptr, {region_object, user});
+                        locked = answer && model.unbox<bool>(answer);
+                    } catch (const std::exception&) {
+                        locked = false;
+                    }
+                    known = closed_regions.emplace(region, locked).first;
+                }
+                closed = known->second;
+            }
+            stages << (count++ ? "," : "") << "{\"id\":" << stage_id << ",\"region\":" << region
+                   << ",\"difficulty\":" << model.unbox<int>(model.call(stage, "get_Difficulty"))
+                   << ",\"number\":" << model.unbox<int>(model.call(stage, "get_Number"))
+                   << ",\"boss\":" << (model.get<bool>(stage, "HasBoss") ? "true" : "false")
+                   << ",\"passed\":" << (model.get<bool>(stats, "Passed") ? "true" : "false")
+                   << ",\"stars\":" << model.get<int>(stats, "Stars") << ",\"wins\":" << wins
+                   << ",\"losses\":" << losses << ",\"last\":" << last
+                   << ",\"energy\":" << (price_energy ? static_cast<long long>(model.unbox<double>(price_energy)) : 0)
+                   << ",\"keys\":" << keys_price
+                   << ",\"autoClimb\":" << (climb && model.unbox<bool>(climb) ? "true" : "false")
+                   << ",\"lockedToday\":" << (closed ? "true" : "false") << '}';
+        }
+    } catch (const std::exception& error) {
+        return finish("unavailable", error.what());
+    }
+    // The crypts open today, as the Faction Wars map shows them: the game's own test
+    // (FactionRegionAccess.Opened: open by its date, or a region pass). Asked after the
+    // read guard above is released, since the test reads the account itself.
+    try {
+        void* access = model.klass_anywhere("Client.ViewModel.Contextes.FractionWars", "FactionRegionAccess");
+        void* opened = access && !crypts.empty() ? model.method(access, "Opened", 1) : nullptr;
+        output << ",\"openCrypts\":[";
+        int listed = 0;
+        for (const auto& [region, region_object] : crypts) {
+            void* open = opened ? model.invoke(opened, nullptr, {region_object}) : nullptr;
+            if (open && model.unbox<bool>(open)) output << (listed++ ? "," : "") << region;
+        }
+        output << ']';
+    } catch (const std::exception& error) {
+        output << ",\"openCryptsError\":\"" << json_escape(error.what()) << '"';
+    }
+    output << ",\"stages\":[" << stages.str() << ']';
+    finish("captured", "");
+}
+
+void open_pve_selection(const BonusRequest& request) {
+    if (!g_shared_state) return;
+    raid::capture::ScopedManagedRoots roots(capture_root_api());
+    const int stage_id = request.count >= 1 ? request.hero_ids[0] : 0;
+    const int view = request.count >= 2 ? request.hero_ids[1] : 0;
+    std::ostringstream output;
+    output << "{\"schema\":1,\"type\":\"pve_open\",\"nonce\":" << request.nonce
+           << ",\"observedAtTick\":" << GetTickCount64() << ",\"stageId\":" << stage_id;
+    auto finish = [&](const char* status, const std::string& reason) {
+        output << ",\"status\":\"" << status << '"';
+        if (!reason.empty()) output << ",\"reason\":\"" << json_escape(reason) << '"';
+        output << '}';
+        publish_shared_json(g_shared_state->team_data, output.str());
+    };
+    if (!roots.ready()) return finish("unavailable", "roots_unavailable");
+    if (stage_id <= 0 || (view != kViewHeroesSelectionStory && view != kViewHeroesSelectionDungeons))
+        return finish("rejected", "bad_request");
+    ManagedRuntime model(GetModuleHandleW(L"GameAssembly.dll"), g_api.domain_get());
+    const char* step = "battle_state";  // named in the reason when the game throws
+    try {
+        if (read_battle_activity(model).active()) return finish("rejected", "in_battle");
+        step = "stage_passed";
+        {
+            void* user = nullptr;
+            ScopedUserReadGuard guard{user};
+            if (!g_app_model_read_user_method ||
+                !safe_runtime_invoke_nullable_int_none(g_app_model_read_user_method, refresh_app_model_instance(), &user) ||
+                !user)
+                return finish("unavailable", "user_unavailable");
+            int id = stage_id;
+            void* passed = model.call(model.call(user, "get_Stages"), "IsPassed", {&id});
+            if (!passed || !model.unbox<bool>(passed)) return finish("rejected", "stage_not_passed");
+        }
+        step = "open";
+        void* dialog = model.klass_anywhere("Client.ViewModel.Contextes.HeroesSelectionDialog",
+                                            "HeroesSelectionPveDialogContext");
+        void* state = model.allocate(model.nested_class(dialog, "State"), true);
+        model.set<int>(state, "StageId", stage_id);
+        model.set<int>(state, "RequestSourceId",
+                       view == kViewHeroesSelectionStory ? kSourceStorylineMap : kSourceDungeonsMap);
+        void* view_model = model.klass_anywhere("Client.ViewModel", "AppViewModel");
+        void* routing = model.invoke(model.method(view_model, "get_Routing", 0), nullptr);
+        if (!routing) return finish("unavailable", "routing_unavailable");
+        g_pve_open_generation.store(g_pve_selection_generation.load(std::memory_order_acquire),
+                                    std::memory_order_release);
+        int key = view;
+        {
+            ScopedInternalAction internal;
+            model.invoke(model.method(model.object_class(routing), "Open", 2), routing, {&key, state});
+        }
+        diagnostic("pve_selection_open stage=" + std::to_string(stage_id) + " view=" + std::to_string(view));
+        finish("opened", "");
+    } catch (const std::exception& error) {
+        finish("unavailable", std::string(step) + ": " + error.what());
+    }
+}
+
+void* ui_screen(const ManagedRuntime&, raid::capture::ScopedManagedRoots&, int);
+
+std::vector<int> selection_ids(const ManagedRuntime& model, void* context) {
+    void* heroes = model.call(context, "HeroesForBattle");
+    std::vector<int> ids;
+    if (!heroes) return ids;
+    const auto length = model.api<std::uintptr_t (*)(void*)>("il2cpp_array_length")(heroes);
+    const auto header = static_cast<std::size_t>(model.api<std::uintptr_t (*)()>("il2cpp_array_object_header_size")());
+    for (std::uintptr_t i = 0; i < length && i < 10; ++i) {
+        const int id = *reinterpret_cast<int*>(static_cast<unsigned char*>(heroes) + header + i * sizeof(int));
+        if (id > 0) ids.push_back(id);
+    }
+    return ids;
+}
+
+// A compact change detector for the ordered squad (the host also checks the full list).
+int squad_stamp(const std::vector<int>& ids) {
+    std::uint32_t stamp = 1;
+    for (const int id : ids) stamp = stamp * 1000003u + static_cast<std::uint32_t>(id);
+    return static_cast<int>((stamp & 0x7fffffffU) | 1u);
+}
+
+void start_pve_battle(const BonusRequest& request) {
+    if (!g_shared_state) return;
+    raid::capture::ScopedManagedRoots roots(capture_root_api());
+    const int stage_id = request.count >= 1 ? request.hero_ids[0] : 0;
+    const int requested = request.count >= 2 ? request.hero_ids[1] : 0;
+    std::ostringstream output;
+    output << "{\"schema\":1,\"type\":\"pve_start\",\"nonce\":" << request.nonce
+           << ",\"observedAtTick\":" << GetTickCount64() << ",\"stageId\":" << stage_id;
+    auto finish = [&](const char* status, const std::string& reason) {
+        output << ",\"status\":\"" << status << '"';
+        if (!reason.empty()) output << ",\"reason\":\"" << json_escape(reason) << '"';
+        output << '}';
+        publish_shared_json(g_shared_state->team_data, output.str());
+    };
+    if (!roots.ready()) return finish("unavailable", "roots_unavailable");
+    if (stage_id <= 0 || requested < 1 || requested > 100) return finish("rejected", "bad_request");
+    ManagedRuntime model(GetModuleHandleW(L"GameAssembly.dll"), g_api.domain_get());
+    const char* step = "battle_state";  // named in the reason when the game throws
+    try {
+        if (read_battle_activity(model).active()) return finish("rejected", "in_battle");
+        step = "dialog";
+        // Only the dialog this request's open produced: a newer OnEnabled than the open.
+        const bool scoring = request.count == 5;
+        if (!scoring && g_pve_selection_generation.load(std::memory_order_acquire) <=
+            g_pve_open_generation.load(std::memory_order_acquire))
+            return finish("waiting", "selection_not_open");
+        void* context = scoring ? ui_screen(model, roots, kUiPveSelection)
+                                : capture_root_target(g_pve_selection_root.load(std::memory_order_acquire));
+        if (!context || !roots.keep(context)) return finish("waiting", "selection_not_open");
+        const int dialog_stage = model.unbox<int>(model.call(context, "get_StageId"));
+        if (dialog_stage != stage_id) return finish("rejected", "other_stage");
+        step = "team";
+        const auto hero_ids = selection_ids(model, context);
+        if (scoring && (capture_account_user_id(refresh_app_model_instance()) != request.hero_ids[3] ||
+                        squad_stamp(hero_ids) != request.hero_ids[4] || request.hero_ids[2] != 1 ||
+                        ui_screen(model, roots, kUiAutoBattle) || ui_screen(model, roots, kUiMessageBox)))
+            return finish("rejected", "selection_changed");
+        output << ",\"heroIds\":[";
+        for (std::size_t index = 0; index < hero_ids.size(); ++index) output << (index ? "," : "") << hero_ids[index];
+        output << ']';
+        if (hero_ids.empty()) return finish("rejected", "no_team");
+        // Super Raid as the run's rule asks (ids[2]: BattleMultiplier 1 None, 2 Double,
+        // 3 Triple; none given: a single battle). The dialog hands its Multiplier to
+        // CreatePveBattleCmd and to its price, for this start only; the account's own
+        // Super Raid setting is not changed.
+        if (!model.has_field(context, "Multiplier")) return finish("rejected", "super_raid_unknown");
+        const int multiplier = model.get<int>(context, "Multiplier");
+        output << ",\"superRaid\":" << multiplier;
+        constexpr int kSingleBattle = 1;  // BattleMultiplier.None
+        const int wanted = request.count >= 3 && request.hero_ids[2] >= 1 && request.hero_ids[2] <= 3
+                               ? request.hero_ids[2] : kSingleBattle;
+        output << ",\"multiplier\":" << wanted;
+        if (multiplier != wanted) model.set<int>(context, "Multiplier", wanted);
+        step = "price";
+        void* price = model.call(context, "get_StartPrice");
+        void* stage = model.call(context, "get_LazyStage");
+        int affordable = 0;
+        bool locked = false, climb = false, auto_battle = false;
+        std::string overflow;
+        {
+            void* user = nullptr;
+            ScopedUserReadGuard guard{user};
+            if (!g_app_model_read_user_method ||
+                !safe_runtime_invoke_nullable_int_none(g_app_model_read_user_method, refresh_app_model_instance(), &user) ||
+                !user)
+                return finish("unavailable", "user_unavailable");
+            step = "affordable";
+            void* account = model.call(user, "get_Account");
+            // How many starts the account can pay, per priced resource. Not the game's
+            // Account.Count: it skips resources missing from the account, and energy at
+            // zero is missing, so it ends on an empty Nullable and throws.
+            affordable = 0;
+            if (account && price) {
+                affordable = 100;
+                for (const auto& [type, slot] : dictionary_slots(model, model.get<void*>(price, "RawValues"), 64)) {
+                    const double need = *reinterpret_cast<double*>(slot);
+                    if (need <= 0) continue;
+                    if (scoring && type != kResourceEnergy) return finish("rejected", "other_cost");
+                    int resource = type;
+                    void* have = model.call(account, "ResourceCount", {&resource});
+                    const double amount = have ? model.unbox<double>(have) : 0.0;
+                    affordable = std::min(affordable, amount > 0 ? static_cast<int>(amount / need) : 0);
+                }
+            }
+            step = "account_checks";
+            // Auto battle. The dialog's auto battle checkbox is enabled only where a battle
+            // can be fought by hand (the game enables it for event dungeon challenge stages,
+            // get_IsAutoBattleCheckboxEnabled); there it must be ticked. Everywhere else the
+            // checkbox is off and ordinary battles are fought on auto.
+            auto_battle = true;
+            void* has_option = model.call(context, "get_IsAutoBattleCheckboxEnabled");
+            if (has_option && model.unbox<bool>(has_option)) {
+                void* checkbox = model.get<void*>(context, "AutoBattleCheckbox");
+                void* ticked = checkbox ? model.call(checkbox, "get_AutoBattleSelected") : nullptr;
+                auto_battle = ticked && model.unbox<bool>(ticked);
+            }
+            void* inbox = model.call(user, "get_Inbox");
+            void* warning = inbox && stage ? model.call(inbox, "PrizeOverflowWarningKey", {stage}) : nullptr;
+            overflow = model.string_value(warning);
+            int id = stage_id;
+            void* auto_climb = model.call(model.call(user, "get_Stages"), "GetAutoClimbModeForStageWith", {&id});
+            climb = auto_climb && model.unbox<bool>(auto_climb);
+            void* region = stage ? model.call(stage, "get_Region") : nullptr;
+            void* extensions = model.klass_anywhere("Client.ViewModel.Contextes.Extensions", "RegionExtensions");
+            void* open_day = region ? model.invoke(model.method(extensions, "IsLockedByOpenDay", 2), nullptr, {region, user})
+                                    : nullptr;
+            locked = open_day && model.unbox<bool>(open_day);
+        }
+        output << ",\"affordable\":" << affordable;
+        if (locked) return finish("rejected", "locked_today");
+        if (climb) return finish("rejected", "auto_climb_on");
+        if (!overflow.empty()) return finish("rejected", "storage_full");
+        if (!auto_battle) return finish("rejected", "auto_battle_off");
+        if (affordable < 1) return finish("rejected", "not_enough_energy");
+        // One ordinary battle per start: the game's own repeat (an auto battle count)
+        // stalled on the result screen after the first battle when started from here.
+        const int runs = 1;
+        output << ",\"runs\":" << runs;
+        if (!property_bool(model, context, "BattleButtonEnabled")) return finish("rejected", "start_disabled");
+        step = "start";
+        // The dialog's Start button (command "StartBattle"): one ordinary battle, after
+        // the checks above (energy there, Super Raid off, no auto climb, storage room).
+        if (!press_command(model, context, "StartBattle")) return finish("unavailable", "no_start_command");
+        diagnostic("pve_battle_started stage=" + std::to_string(stage_id) + " runs=" + std::to_string(runs) +
+                   " heroes=" + std::to_string(hero_ids.size()));
+        finish("submitted", "");
+    } catch (const std::exception& error) {
+        finish("unavailable", std::string(step) + ": " + error.what());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arena battles for the daily board: Classic Arena and Tag Team Arena, started
+// the way the game's own arena lists start them. Four requests on the game
+// thread, answered in the team_data slot; ids[0] is the arena (1 Classic,
+// 2 Tag Team), an opponent is ids[1] and ids[2]: its user id in 30-bit parts,
+// each plus one (request ids must be positive).
+//   10 arena_state    the opponent list as the game keeps it (read only): result,
+//                     power, champions per team, cooldown; tokens, free refresh,
+//                     defence
+//   11 arena_open     open the team selection for one opponent, as the list's
+//                     Start button does: Routing.Open(view, opponent state)
+//   12 arena_start    start that battle with the team the game put in the dialog,
+//                     on the dialog's auto battle, only when the account holds the
+//                     tokens; nothing is bought or refilled, gems never. ids[3] 2:
+//                     not against an opponent stronger than that team (closes it)
+//   13 arena_refresh  the free opponent refresh (never the paid one)
+// ---------------------------------------------------------------------------
+
+constexpr int kViewHeroesSelectionArena = 1011;     // ViewKey of HeroesSelectionArenaDialogContext
+constexpr int kViewHeroesSelectionArena3x3 = 1110;  // ViewKey of HeroesSelectionArena3x3DialogContext
+constexpr int kResourceArenaToken = 3;              // ResourceTypeId.Token
+constexpr int kResourceGem = 4;                     // ResourceTypeId.Gem
+constexpr int kResourceArena3x3Token = 6;           // ResourceTypeId.Arena3x3Token
+constexpr int kOpponentWon = 2;                     // ArenaOpponentStatus.Won: beaten, the game disables its Start
+
+std::atomic<std::uint64_t> g_arena_open_generation{};
+
+long long arena_opponent_id(const BonusRequest& request) {
+    if (request.count < 3 || request.hero_ids[1] < 1 || request.hero_ids[2] < 1) return 0;
+    return static_cast<long long>(request.hero_ids[1] - 1) | (static_cast<long long>(request.hero_ids[2] - 1) << 30);
+}
+
+const char* arena_dialog_class(int mode) {
+    return mode == kArenaClassic ? "HeroesSelectionArenaDialogContext" : "HeroesSelectionArena3x3DialogContext";
+}
+
+// The references of a List<T>, ReadOnlyCollection<T> or T[].
+std::vector<void*> managed_items(const ManagedRuntime& model, void* collection, std::size_t limit = 2000) {
+    std::vector<void*> result;
+    if (!collection) return result;
+    if (!model.has_field(collection, "_items") && model.has_field(collection, "list"))
+        collection = model.get<void*>(collection, "list");  // ReadOnlyCollection<T>
+    if (!collection) return result;
+    void* array = collection;
+    std::size_t size = 0;
+    if (model.has_field(collection, "_items") && model.has_field(collection, "_size")) {
+        array = model.get<void*>(collection, "_items");
+        const int count = model.get<int>(collection, "_size");
+        size = count > 0 ? static_cast<std::size_t>(count) : 0;
+    } else if (model.api<int (*)(void*)>("il2cpp_class_get_rank")(model.object_class(collection)) > 0) {
+        size = static_cast<std::size_t>(model.api<std::uintptr_t (*)(void*)>("il2cpp_array_length")(collection));
+    } else {
+        throw std::runtime_error("unsupported_collection");
+    }
+    if (!array) return result;
+    const auto header = static_cast<std::size_t>(model.api<std::uintptr_t (*)()>("il2cpp_array_object_header_size")());
+    const auto length = static_cast<std::size_t>(model.api<std::uintptr_t (*)(void*)>("il2cpp_array_length")(array));
+    for (std::size_t index = 0; index < size && index < length && index < limit; ++index)
+        result.push_back(*reinterpret_cast<void**>(static_cast<unsigned char*>(array) + header + index * sizeof(void*)));
+    return result;
+}
+
+#include "tournament_rewards.hpp"
+
+// The account's global events as the game keeps them (read request kind 20):
+// UserWrapper.GlobalEvents.EventsData, its solo events, tournaments, clan
+// tournaments and events without completion, each with its id and dates. A date
+// is a Nullable<DateTime> sent as its 16 raw bytes (hex), decoded by the reader.
+// The board (argument 2) reads tournaments, solo events and their own quest states.
+//   lists: {soloEvents|tournaments|cvcTournaments|withoutCompletion: [{id, gboId, revision, questId,
+//           teaserStart, start, end, takePrizeDeadline, settings}]}
+void capture_global_events(const BonusRequest& request) {
+    if (!g_shared_state) return;
+    raid::capture::ScopedManagedRoots roots(capture_root_api());
+    std::ostringstream output;
+    output << "{\"schema\":1,\"type\":\"global_events\",\"nonce\":" << request.nonce
+           << ",\"observedAtTick\":" << GetTickCount64();
+    void* app = roots.ready() ? refresh_app_model_instance() : nullptr;
+    void* user_wrapper = nullptr;
+    if (app) safe_read_field(app, "_userWrapper", nullptr, user_wrapper);
+    if (!user_wrapper) {
+        output << ",\"status\":\"unavailable\",\"reason\":\"user_wrapper_unavailable\"}";
+        publish_shared_json(g_shared_state->team_data, output.str());
+        return;
+    }
+    const bool board = request.hero_ids[0] == 2;
+    std::vector<int> prototypes;
+    std::unordered_map<int, void*> solo_info;
+    if (board) output << ",\"userId\":" << capture_account_user_id(app);
+    ManagedRuntime model(GetModuleHandleW(L"GameAssembly.dll"), g_api.domain_get());
+    std::string stage = "GlobalEvents";
+    try {
+        void* wrapper = model.get<void*>(user_wrapper, "GlobalEvents");
+        stage = "EventsData";
+        void* data = wrapper ? model.get<void*>(wrapper, "EventsData") : nullptr;
+        if (!data) throw std::runtime_error("no_events_data");
+        auto field_names = model.api<const char* (*)(void*)>("il2cpp_field_get_name");
+        auto class_fields = model.api<void* (*)(void*, void**)>("il2cpp_class_get_fields");
+        auto field_flags = model.api<int (*)(void*)>("il2cpp_field_get_flags");
+        auto field_type = model.api<const void* (*)(void*)>("il2cpp_field_get_type");
+        auto type_kind = model.api<int (*)(const void*)>("il2cpp_type_get_type");
+        auto class_name = model.api<const char* (*)(void*)>("il2cpp_class_get_name");
+        // An object's own int fields and the class names of its set object fields.
+        auto int_fields = [&](void* object) {
+            std::ostringstream out;
+            out << "{\"class\":\"" << json_escape(class_name(model.object_class(object))) << '"';
+            void* iterator = nullptr;
+            while (void* field = class_fields(model.object_class(object), &iterator)) {
+                constexpr int kStatic = 0x10;
+                constexpr int kInt32 = 0x08;   // IL2CPP_TYPE_I4
+                constexpr int kInt64 = 0x0a;   // IL2CPP_TYPE_I8
+                constexpr int kClass = 0x12;   // IL2CPP_TYPE_CLASS
+                if (field_flags(field) & kStatic) continue;
+                const char* name = field_names(field);
+                const int kind = type_kind(field_type(field));
+                if (kind == kInt32) out << ",\"" << json_escape(name) << "\":" << model.get<int>(object, name);
+                else if (kind == kInt64) out << ",\"" << json_escape(name) << "\":" << model.get<std::int64_t>(object, name);
+                else if (kind == kClass) {
+                    void* value = model.get<void*>(object, name);
+                    if (value) out << ",\"" << json_escape(name) << "\":\"<" << json_escape(class_name(model.object_class(value))) << ">\"";
+                }
+            }
+            out << '}';
+            return out.str();
+        };
+        auto hex = [](const std::array<unsigned char, 16>& bytes) {
+            static const char digits[] = "0123456789abcdef";
+            std::string text;
+            for (unsigned char value : bytes) {
+                text += digits[value >> 4];
+                text += digits[value & 15];
+            }
+            return text;
+        };
+        output << ",\"lists\":{";
+        bool first_list = true;
+        for (const char* name : {"_soloEvents", "_tournaments", "_cvcTournaments", "_withoutCompletionEvents"}) {
+            const bool solo = std::strcmp(name, "_soloEvents") == 0;
+            if (board && !solo && std::strcmp(name, "_tournaments") != 0) continue;
+            stage = name;
+            output << (first_list ? "" : ",") << '"' << (name + 1) << "\":[";
+            first_list = false;
+            void* collection = model.has_field(data, name) ? model.get<void*>(data, name) : nullptr;
+            bool first = true;
+            for (void* event : managed_items(model, collection, 400)) {
+                if (!event) continue;
+                output << (first ? "" : ",") << "{\"id\":" << model.get<int>(event, "Id")
+                       << ",\"gboId\":" << model.get<int>(event, "GboId")
+                       << ",\"revision\":" << model.get<int>(event, "Revision");
+                first = false;
+                void* quest_data = model.get<void*>(event, "QuestData");
+                void* quest = quest_data && model.has_field(quest_data, "Quest") ? model.get<void*>(quest_data, "Quest") : nullptr;
+                if (quest && board) {
+                    const int prototype = model.get<int>(quest, "PrototypeId");
+                    if (prototype > 0) prototypes.push_back(prototype);
+                    output << ",\"quest\":{\"PrototypeId\":" << prototype << '}';
+                    const auto title = resolve_object_name(quest);
+                    output << ",\"name\":\"" << json_escape(title.display) << '"';
+                    auto* info = tournament::field(model, quest, "GlobalEventInfo");
+                    if (solo && prototype > 0) solo_info[prototype] = info;
+                    int kind = 0;
+                    bool has_kind = false;
+                    if (!solo && info && read_nullable_int_field(info, "TournamentKindId", has_kind, kind) && has_kind)
+                        output << ",\"kind\":\"" << json_escape(tournament::kind_name(model, kind)) << '"';
+                } else if (quest) output << ",\"quest\":" << int_fields(quest);
+                void* dates = model.get<void*>(event, "DateCondition");
+                if (dates) {
+                    for (const auto& [key, field] : {std::pair{"teaserStart", "TeaserStart"}, std::pair{"start", "Start"},
+                                                     std::pair{"end", "End"}, std::pair{"takePrizeDeadline", "TakePrizeDeadline"},
+                                                     std::pair{"bracketDuration", "BracketDuration"}, std::pair{"rewardDuration", "RewardDuration"}}) {
+                        if (model.has_field(dates, field))
+                            output << ",\"" << key << "\":\"" << hex(model.get<std::array<unsigned char, 16>>(dates, field)) << '"';
+                    }
+                }
+                if (board) { output << '}'; continue; }
+                std::string settings = il2cpp_string_utf8(model.get<void*>(event, "InterfaceSettingsJson"));
+                if (settings.size() > 600) settings.resize(600);
+                output << ",\"settings\":\"" << json_escape(settings) << "\"}";
+            }
+            output << ']';
+        }
+        output << '}';
+        // The user's opened quest states: a tournament's points are its state's completions.
+        stage = "OpenedStates";
+        output << ",\"opened\":[";
+        void* quests = model.get<void*>(user_wrapper, "Quests");
+        void* quest_data = quests ? model.get<void*>(quests, "QuestData") : nullptr;
+        std::unordered_map<int, int> event_points;
+        if (board && !solo_info.empty()) {
+            auto* globals = tournament::field(model, quest_data, "GlobalEventsData");
+            const auto values = read_int_int_dictionary(tournament::field(model, globals, "SoloEventPointsByStateId"));
+            if (values.valid)
+                for (std::size_t i = 0; i < values.count; ++i) event_points[values.keys[i]] = values.values[i];
+        }
+        bool first_state = true;
+        for (void* state : managed_items(model, quest_data ? model.get<void*>(quest_data, "OpenedStates") : nullptr, 1000)) {
+            if (!state) continue;
+            if (board && std::find(prototypes.begin(), prototypes.end(), model.get<int>(state, "PrototypeId")) == prototypes.end())
+                continue;
+            output << (first_state ? "" : ",") << "{\"questId\":" << model.get<int>(state, "QuestId")
+                   << ",\"prototypeId\":" << model.get<int>(state, "PrototypeId")
+                   << ",\"stateId\":" << model.get<int>(state, "StateId");
+            {
+                const auto opened_at = model.get<std::array<unsigned char, 8>>(state, "TimeOpened");
+                std::array<unsigned char, 16> padded{};
+                padded[0] = 1;
+                std::memcpy(padded.data() + 8, opened_at.data(), 8);
+                output << ",\"timeOpened\":\"" << hex(padded) << '"';
+            }
+            for (const auto& [key, field] : {std::pair{"timeStarted", "TimeStarted"}, std::pair{"timeDeadline", "TimeDeadline"},
+                                             std::pair{"takePrizeDeadline", "TakePrizeDeadline"}}) {
+                if (model.has_field(state, field))
+                    output << ",\"" << key << "\":\"" << hex(model.get<std::array<unsigned char, 16>>(state, field)) << '"';
+            }
+            output << ",\"completions\":[";
+            first_state = false;
+            bool first_completion = true;
+            const auto solo = solo_info.find(model.get<int>(state, "PrototypeId"));
+            if (board && solo != solo_info.end()) {
+                try {
+                    output << tournament::solo_json(model, state, solo->second, event_points);
+                } catch (const std::exception&) {
+                    output << "{}";
+                }
+                output << "]}";
+                continue;
+            }
+            for (void* completion : managed_items(model, model.get<void*>(state, "Completions"), 50)) {
+                if (!completion) continue;
+                if (board) {
+                    auto* condition = tournament::field(model, completion, "ByTournament");
+                    auto* rating = tournament::field(model, condition, "GlobalRatingInfo");
+                    if (!rating) continue;
+                    output << (first_completion ? "" : ",") << tournament::rating_json(model, rating);
+                    first_completion = false;
+                    continue;
+                }
+                output << (first_completion ? "" : ",") << int_fields(completion);
+                first_completion = false;
+                void* iterator = nullptr;
+                while (void* field = class_fields(model.object_class(completion), &iterator)) {
+                    constexpr int kStatic = 0x10;
+                    constexpr int kClass = 0x12;
+                    if ((field_flags(field) & kStatic) || type_kind(field_type(field)) != kClass) continue;
+                    void* condition = model.get<void*>(completion, field_names(field));
+                    if (!condition) continue;
+                    output << "," << int_fields(condition);
+                    void* rating = model.has_field(condition, "GlobalRatingInfo") ? model.get<void*>(condition, "GlobalRatingInfo") : nullptr;
+                    if (rating)
+                        output << ",{\"ratingType\":" << model.get<int>(rating, "TypeId")
+                               << ",\"points\":" << model.get<std::int64_t>(rating, "Points")
+                               << ",\"lastUpdate\":\"" << hex(model.get<std::array<unsigned char, 16>>(rating, "LastUpdateTime")) << "\"}";
+                }
+            }
+            output << "]}";
+        }
+        output << "],\"status\":\"captured\"}";
+    } catch (const std::exception& error) {
+        output.str("");
+        output << "{\"schema\":1,\"type\":\"global_events\",\"nonce\":" << request.nonce
+               << ",\"status\":\"unavailable\",\"reason\":\"" << json_escape(stage + ": " + error.what()) << "\"}";
+    }
+    publish_shared_json(g_shared_state->team_data, output.str());
+}
+
+// The game's server command queue (read request kind 21): AppModel.CmdQueue, its
+// current command (_current) and the pending ones (_pending), each with its
+// fields through the class hierarchy: numbers, flags, enums, DateTime ticks,
+// short strings, and the class names of object fields. Only fields are read.
+void capture_net_state(const BonusRequest& request) {
+    if (!g_shared_state) return;
+    raid::capture::ScopedManagedRoots roots(capture_root_api());
+    std::ostringstream output;
+    const bool retry = (request.kind & 0xFF) == kRequestNetRetry;
+    const bool retry_now = retry && request.count >= 1 && request.hero_ids[0] == 2;
+    const bool resend_now = retry && request.count >= 1 && request.hero_ids[0] == 3;
+    const bool village_now = retry && request.count >= 1 && request.hero_ids[0] == 4;
+    output << "{\"schema\":1,\"type\":\"" << (retry ? "net_retry" : "net_state") << "\",\"nonce\":" << request.nonce
+           << ",\"observedAtTick\":" << GetTickCount64() << battle_activity_json_safe();
+    void* app = roots.ready() ? refresh_app_model_instance() : nullptr;
+    if (!app) {
+        output << ",\"status\":\"unavailable\",\"reason\":\"app_model_unavailable\"}";
+        publish_shared_json(g_shared_state->team_data, output.str());
+        return;
+    }
+    ManagedRuntime model(GetModuleHandleW(L"GameAssembly.dll"), g_api.domain_get());
+    std::string stage = "CmdQueue";
+    try {
+        auto field_names = model.api<const char* (*)(void*)>("il2cpp_field_get_name");
+        auto class_fields = model.api<void* (*)(void*, void**)>("il2cpp_class_get_fields");
+        auto field_flags = model.api<int (*)(void*)>("il2cpp_field_get_flags");
+        auto field_type = model.api<const void* (*)(void*)>("il2cpp_field_get_type");
+        auto field_offset = model.api<std::size_t (*)(void*)>("il2cpp_field_get_offset");
+        auto type_kind = model.api<int (*)(const void*)>("il2cpp_type_get_type");
+        auto class_from_type = model.api<void* (*)(const void*)>("il2cpp_class_from_type");
+        auto class_is_enum = model.api<bool (*)(void*)>("il2cpp_class_is_enum");
+        auto class_parent = model.api<void* (*)(void*)>("il2cpp_class_get_parent");
+        auto class_name = model.api<const char* (*)(void*)>("il2cpp_class_get_name");
+        auto class_is_valuetype = model.api<bool (*)(void*)>("il2cpp_class_is_valuetype");
+        auto class_field = model.api<void* (*)(void*, const char*)>("il2cpp_class_get_field_from_name");
+        // A value type's field offsets count the boxed object's header.
+        const std::size_t box_header = sizeof(void*) * 2;
+        // A plain number of the given type kind at an address (enums as int); false otherwise.
+        auto number_at = [&](std::ostringstream& value, const void* type, const unsigned char* at) {
+            const int kind = type_kind(type);
+            if (kind == 0x02) value << (*at ? "true" : "false");
+            else if (kind == 0x08 || kind == 0x09) value << *reinterpret_cast<const std::int32_t*>(at);
+            else if (kind == 0x0a || kind == 0x0b) value << *reinterpret_cast<const std::int64_t*>(at);
+            else if (kind == 0x11) {
+                void* value_class = class_from_type(type);
+                const char* value_name = value_class ? class_name(value_class) : "";
+                if (value_class && class_is_enum(value_class)) value << *reinterpret_cast<const std::int32_t*>(at);
+                else if (value_name && std::strcmp(value_name, "DateTime") == 0)
+                    value << (*reinterpret_cast<const std::int64_t*>(at) & 0x3FFFFFFFFFFFFFFFLL);
+                else return false;
+            } else return false;
+            return true;
+        };
+        // An object's instance fields up its class hierarchy, read by offset.
+        auto fields_json = [&](void* object) {
+            std::ostringstream out;
+            out << "{\"class\":\"" << json_escape(class_name(model.object_class(object))) << '"';
+            auto* base = static_cast<unsigned char*>(object);
+            for (void* klass = model.object_class(object); klass; klass = class_parent(klass)) {
+                const char* owner = class_name(klass);
+                if (owner && std::strcmp(owner, "Object") == 0) break;
+                void* iterator = nullptr;
+                while (void* field = class_fields(klass, &iterator)) {
+                    constexpr int kStatic = 0x10;
+                    if (field_flags(field) & kStatic) continue;
+                    const char* name = field_names(field);
+                    const void* type = field_type(field);
+                    const int kind = type_kind(type);
+                    const std::size_t offset = field_offset(field);
+                    if (offset == 0 || offset > 0x1000) continue;
+                    unsigned char* at = base + offset;
+                    std::ostringstream value;
+                    bool have = true;
+                    void* generic_class = kind == 0x15 ? class_from_type(type) : nullptr;
+                    const bool generic_value = generic_class && class_is_valuetype(generic_class);
+                    if (kind == 0x0e) {
+                        std::string text = il2cpp_string_utf8(*reinterpret_cast<void**>(at));
+                        if (text.size() > 120) text.resize(120);
+                        value << '"' << json_escape(text) << '"';
+                    } else if (generic_value) {
+                        // Nullable<T>: its hasValue flag, then T when it has one; other structs are skipped.
+                        const char* generic_name = class_name(generic_class);
+                        void* has_field = class_field(generic_class, "hasValue");
+                        void* value_field = class_field(generic_class, "value");
+                        if (!generic_name || std::strncmp(generic_name, "Nullable", 8) != 0 || !has_field || !value_field) {
+                            have = false;
+                        } else if (!at[field_offset(has_field) - box_header]) {
+                            value << "null";
+                        } else {
+                            std::ostringstream inner;
+                            if (number_at(inner, field_type(value_field), at + field_offset(value_field) - box_header))
+                                value << inner.str();
+                            else value << "\"<value>\"";
+                        }
+                    } else if (kind == 0x12 || kind == 0x15 || kind == 0x1d || kind == 0x1c || kind == 0x14) {
+                        void* reference = *reinterpret_cast<void**>(at);
+                        if (reference) value << "\"<" << json_escape(class_name(model.object_class(reference))) << ">\"";
+                        else value << "null";
+                    } else {
+                        have = number_at(value, type, at);
+                    }
+                    if (have) out << ",\"" << json_escape(name) << "\":" << value.str();
+                }
+            }
+            out << '}';
+            return out.str();
+        };
+        void* queue = model.get<void*>(app, "CmdQueue");
+        if (!queue) throw std::runtime_error("no_cmd_queue");
+        output << ",\"queue\":" << fields_json(queue);
+        stage = "_current";
+        void* current = model.has_field(queue, "_current") ? model.get<void*>(queue, "_current") : nullptr;
+        output << ",\"current\":" << (current ? fields_json(current) : std::string("null"));
+        if (current && model.has_field(current, "_state")) {
+            void* state = model.get<void*>(current, "_state");
+            if (state) output << ",\"currentState\":" << fields_json(state);
+        }
+        stage = "_pending";
+        output << ",\"pending\":[";
+        void* pending = model.has_field(queue, "_pending") ? model.get<void*>(queue, "_pending") : nullptr;
+        if (pending && model.has_field(pending, "_array")) {
+            void* array = model.get<void*>(pending, "_array");
+            const int head = model.get<int>(pending, "_head");
+            const int size = model.get<int>(pending, "_size");
+            const auto header = static_cast<std::size_t>(model.api<std::uintptr_t (*)()>("il2cpp_array_object_header_size")());
+            const auto length = array ? static_cast<int>(model.api<std::uintptr_t (*)(void*)>("il2cpp_array_length")(array)) : 0;
+            for (int index = 0; index < size && index < 50 && length > 0; ++index) {
+                void* item = *reinterpret_cast<void**>(static_cast<unsigned char*>(array) + header +
+                                                       ((head + index) % length) * sizeof(void*));
+                output << (index ? "," : "") << (item ? fields_json(item) : std::string("null"));
+            }
+        }
+        output << ']';
+        // The battle view's finish command: the request that sends a battle's result. When it
+        // fails, the game's error box offers 再次尝试 (its ManualRetry) and 重新登录; once the box
+        // is gone the command is never sent again and the battle screen waits for it.
+        stage = "battleView";
+        void* view = nullptr;
+        for (void* context : probe_view_contexts(model, roots)) {
+            if (context && std::strcmp(class_name(model.object_class(context)), "ClientBattleViewContext") == 0) {
+                view = context;
+                break;
+            }
+        }
+        void* command = nullptr;
+        bool failed = false;
+        if (view) {
+            output << ",\"battleView\":{\"validationInProgress\":"
+                   << (model.has_field(view, "_validationInProgress") && model.get<bool>(view, "_validationInProgress") ? "true" : "false");
+            command = model.has_field(view, "_validationCommand") ? model.get<void*>(view, "_validationCommand") : nullptr;
+            if (command) {
+                output << ",\"command\":" << fields_json(command);
+                void* state = model.has_field(command, "_state") ? model.get<void*>(command, "_state") : nullptr;
+                if (state) output << ",\"commandState\":" << fields_json(state);
+                // A failed send: the command's state is Error (12), Finished (13) or ManualAbort (15)
+                // while its CmdStatus is not Success (11). Pending/running/retrying states are left alone.
+                const int status = model.has_field(command, "_status") ? model.get<int>(command, "_status") : -1;
+                const int state_type = state && model.has_field(state, "_state") ? model.get<int>(state, "_state") : -1;
+                failed = status != 11 && (state_type == 12 || state_type == 13 || state_type == 15);
+                output << ",\"cmdStatus\":" << status << ",\"cmdState\":" << state_type
+                       << ",\"failed\":" << (failed ? "true" : "false");
+            }
+            output << '}';
+        }
+        if (retry) {
+            stage = resend_now ? "ExecuteBattleFinishCmd" : village_now ? "Village" : "ManualRetry";
+            const char* outcome = !view ? "no_battle_view" : !command ? "no_command" : !failed ? "not_failed"
+                : resend_now ? "resent" : village_now ? "village" : !retry_now ? "would_retry" : "retried";
+            const bool act = view && command && failed;
+            if (retry_now && act) model.call(command, "ManualRetry");
+            if (resend_now && act) model.call(view, "ExecuteBattleFinishCmd");
+            if (village_now && act) {
+                void* error_state = model.klass_anywhere("Client.ViewModel.Contextes.Generic.MessageBox.State", "ErrorState");
+                model.invoke(model.method(error_state, "Village", 0), nullptr);
+            }
+            output << ",\"retry\":\"" << outcome << '"';
+        }
+        output << ",\"status\":\"captured\"}";
+    } catch (const std::exception& error) {
+        output.str("");
+        output << "{\"schema\":1,\"type\":\"net_state\",\"nonce\":" << request.nonce
+               << ",\"status\":\"unavailable\",\"reason\":\"" << json_escape(stage + ": " + error.what()) << "\"}";
+    }
+    publish_shared_json(g_shared_state->team_data, output.str());
+}
+
+// The values of a List<int> (or of an int-sized enum).
+std::vector<int> managed_ints(const ManagedRuntime& model, void* list, std::size_t limit = 64) {
+    std::vector<int> result;
+    if (!list || !model.has_field(list, "_items")) return result;
+    void* array = model.get<void*>(list, "_items");
+    const int size = model.get<int>(list, "_size");
+    if (!array || size <= 0) return result;
+    const auto header = static_cast<std::size_t>(model.api<std::uintptr_t (*)()>("il2cpp_array_object_header_size")());
+    const auto length = static_cast<std::size_t>(model.api<std::uintptr_t (*)(void*)>("il2cpp_array_length")(array));
+    for (std::size_t index = 0; index < static_cast<std::size_t>(size) && index < length && index < limit; ++index)
+        result.push_back(*reinterpret_cast<int*>(static_cast<unsigned char*>(array) + header + index * sizeof(int)));
+    return result;
+}
+
+void* arena_wrapper(const ManagedRuntime& model, void* user, int mode) {
+    return model.call(user, mode == kArenaClassic ? "get_Arena" : "get_Arena3x3");
+}
+
+std::vector<void*> arena_opponents(const ManagedRuntime& model, void* arena, int mode) {
+    return managed_items(model, model.call(arena, mode == kArenaClassic ? "GetOpponents" : "get_Opponents"), 64);
+}
+
+// ---------------------------------------------------------------------------
+// The arena screens as the player sees them. The views bind each button to a
+// command a context registers by name (Context.TryGetCommand); pressing one runs
+// exactly what a click runs. A screen counts while its context is enabled.
+// ---------------------------------------------------------------------------
+constexpr int kViewArenaDialog = 1051;     // ViewKey.ArenaDialog
+constexpr int kViewArena3x3Dialog = 1107;  // ViewKey.Arena3x3Dialog
+constexpr int kViewPortalDialog = 1035;    // ViewKey.PortalDialog
+constexpr int kViewVillage = 1032;         // ViewKey.Village (the routing adds its HUD, the default child)
+
+bool context_enabled(const ManagedRuntime& model, void* context) {
+    void* value = context ? model.call(context, "get_Enabled") : nullptr;
+    return value && model.unbox<bool>(value);
+}
+
+// The newest instance of a tracked screen while it shows, else null.
+void* ui_screen(const ManagedRuntime& model, raid::capture::ScopedManagedRoots& roots, int kind) {
+    void* context = capture_root_target(g_ui_roots[kind].load(std::memory_order_acquire));
+    if (!context || !roots.keep(context)) return nullptr;
+    return context_enabled(model, context) ? context : nullptr;
+}
+
+// Milliseconds since that screen was last enabled (0 when never).
+unsigned long long ui_screen_age(int kind) {
+    const std::uint64_t at = g_ui_enabled_at[kind].load(std::memory_order_acquire);
+    return at ? GetTickCount64() - at : 0;
+}
+
+long long property_int(const ManagedRuntime& model, void* owner, const char* field) {
+    void* property = owner ? model.get<void*>(owner, field) : nullptr;
+    void* value = property ? model.call(property, "get_Value") : nullptr;
+    return value ? model.unbox<int>(value) : -1;
+}
+
+bool property_bool(const ManagedRuntime& model, void* owner, const char* field) {
+    void* property = owner ? model.get<void*>(owner, field) : nullptr;
+    void* value = property ? model.call(property, "get_Value") : nullptr;
+    return value && model.unbox<bool>(value);
+}
+
+// A click the view hands to the context's own handler instead of a command (the
+// village's buildings are clicked in the 3D scene; a shard tile calls its OnClick):
+// the handler method itself, the code the click runs. Only for those screens.
+bool press_handler(const ManagedRuntime& model, void* context, const char* name) {
+    if (!context) return false;
+    void* klass = model.object_class(context);
+    void* handler = model.api<void* (*)(void*, const char*, int)>("il2cpp_class_get_method_from_name")(klass, name, 0);
+    if (!handler) return false;
+    ScopedInternalAction internal;
+    model.invoke(handler, context);
+    return true;
+}
+
+// Presses a button: invokes the command its view is bound to.
+bool press_command(const ManagedRuntime& model, void* context, const char* name) {
+    if (!context || !g_api.string_new) return false;
+    void* key = g_api.string_new(name);
+    void* command = nullptr;
+    void* found = model.invoke(model.method(model.object_class(context), "TryGetCommand", 2), context, {key, &command});
+    if (!found || !model.unbox<bool>(found) || !command) return false;
+    ScopedInternalAction internal;
+    model.invoke(model.method(model.object_class(command), "Invoke", 0), command);
+    return true;
+}
+
+// Classic Arena's battle tab (ArenaDialogContext._battle); Tag Team Arena's list
+// is tracked as its battle tab itself.
+void* arena_battle_tab(const ManagedRuntime& model, void* list, int mode) {
+    if (mode != kArenaClassic) return list;
+    void* property = model.get<void*>(list, "_battle");
+    return property ? model.call(property, "get_Value") : nullptr;
+}
+
+// The list entry of one opponent (CurrentOpponentContext / Arena3x3BattleOpponentItemContext).
+void* arena_list_item(const ManagedRuntime& model, void* list, int mode, long long opponent_id) {
+    void* tab = arena_battle_tab(model, list, mode);
+    void* entries = tab ? model.get<void*>(tab, "_opponents") : nullptr;
+    void* items = entries ? model.get<void*>(entries, "_list") : nullptr;
+    for (void* item : managed_items(model, items, 64)) {
+        void* opponent = item ? model.get<void*>(item, mode == kArenaClassic ? "_opponent" : "_arenaOpponent") : nullptr;
+        if (opponent && model.get<long long>(opponent, "UserId") == opponent_id) return item;
+    }
+    return nullptr;
+}
+
+// Where the player is: which arena screens show, Classic Arena's result page
+// (DialogState 0 the battle, 1 the points), and how long each has shown.
+std::string arena_screen_json(const ManagedRuntime& model, raid::capture::ScopedManagedRoots& roots, int mode) {
+    const int list_kind = mode == kArenaClassic ? kUiArenaList : kUiTagList;
+    const int result_kind = mode == kArenaClassic ? kUiArenaResult : kUiTagResult;
+    void* list = ui_screen(model, roots, list_kind);
+    void* tab = list ? arena_battle_tab(model, list, mode) : nullptr;
+    void* result = ui_screen(model, roots, result_kind);
+    void* reward = mode == kArenaTag ? ui_screen(model, roots, kUiTagReward) : nullptr;
+    void* selection = capture_root_target(g_arena_selection_root.load(std::memory_order_acquire));
+    const bool choosing = selection && roots.keep(selection) && g_arena_selection_mode.load(std::memory_order_acquire) == mode &&
+        object_has_class_name(selection, arena_dialog_class(mode)) && context_enabled(model, selection);
+    // The result as its screen shows it (1 won, 0 lost or drawn, -1 no result screen):
+    // Classic Arena's BattleResultType (1 Victory, 2 Defeat, 3 Draw), Tag Team Arena's
+    // reward screen (IsBattleWon) or result screen (SummaryDefeat). A quick battle
+    // shows its result before the opponent list has it.
+    int won = -1;
+    if (result && mode == kArenaClassic) {
+        const long long type = property_int(model, result, "_battleResultType");
+        won = type == 1 ? 1 : type == 2 || type == 3 ? 0 : -1;
+    } else if (reward) {
+        won = property_bool(model, reward, "_isBattleWon") ? 1 : 0;
+    } else if (result) {
+        won = property_bool(model, result, "_summaryDefeat") ? 0 : 1;
+    }
+    std::ostringstream out;
+    out << "{\"list\":" << (list ? "true" : "false")
+        << ",\"listLoading\":" << (mode == kArenaClassic && tab && property_bool(model, tab, "_isLoading") ? "true" : "false")
+        << ",\"listMs\":" << (list ? ui_screen_age(list_kind) : 0)
+        << ",\"result\":" << (result ? "true" : "false")
+        << ",\"resultPage\":" << (result && mode == kArenaClassic ? property_int(model, result, "_dialogState") : 0)
+        << ",\"resultMs\":" << (result ? ui_screen_age(result_kind) : 0)
+        << ",\"reward\":" << (reward ? "true" : "false")
+        << ",\"rewardMs\":" << (reward ? ui_screen_age(kUiTagReward) : 0)
+        << ",\"resultWon\":" << won
+        << ",\"selection\":" << (choosing ? "true" : "false") << '}';
+    return out.str();
+}
+
+std::vector<void*> arena_opponent_teams(const ManagedRuntime& model, void* opponent, int mode) {
+    if (mode == kArenaClassic) return {model.get<void*>(opponent, "TeamSetup")};
+    return managed_items(model, model.get<void*>(opponent, "MultiTeamSetup"), 8);
+}
+
+// The opponent's team power as the arena list shows it: its team's CombatPower, for Tag
+// Team Arena the three teams' sum (CurrentOpponentContext.Set,
+// Arena3x3BattleOpponentItemContext.Set). ArenaOpponent.TotalPower is the whole account's.
+long long arena_opponent_power(const ManagedRuntime& model, void* opponent, int mode) {
+    long long power = 0;
+    for (void* team : arena_opponent_teams(model, opponent, mode))
+        if (team) power += model.get<int>(team, "CombatPower");
+    return power;
+}
+
+// Our team power as the team selection shows it: the squad's TeamPower, for Tag Team Arena
+// the three squads' sum. 0 while the dialog has not computed it.
+long long arena_team_power(const ManagedRuntime& model, void* context, int mode) {
+    std::vector<void*> squads;
+    if (mode == kArenaClassic) {
+        squads.push_back(model.get<void*>(context, "MySquad"));
+    } else {
+        void* user_squads = model.get<void*>(context, "_userSquads");
+        void* list = user_squads ? model.get<void*>(user_squads, "_heroesSquads") : nullptr;
+        squads = managed_items(model, list ? model.get<void*>(list, "_list") : nullptr, 8);
+    }
+    long long power = 0;
+    for (void* squad : squads)
+        if (squad) power += model.get<int>(squad, "<TeamPower>k__BackingField");
+    return power;
+}
+
+std::string arena_opponent_json(const ManagedRuntime& model, void* opponent, void* arena, int mode) {
+    const std::vector<void*> teams = arena_opponent_teams(model, opponent, mode);
+    std::ostringstream out;
+    out << "{\"id\":" << model.get<long long>(opponent, "UserId") << ",\"status\":" << model.get<int>(opponent, "Status")
+        << ",\"teams\":[";
+    for (std::size_t index = 0; index < teams.size(); ++index) {
+        void* team = teams[index];
+        const std::size_t heroes = team ? managed_items(model, model.get<void*>(team, "HeroSlotSetups"), 16).size() : 0;
+        out << (index ? "," : "") << heroes;
+    }
+    out << "],\"multi\":[";
+    const std::vector<int> multi = managed_ints(model, model.get<void*>(opponent, "MultiStatus"), 8);
+    for (std::size_t index = 0; index < multi.size(); ++index) out << (index ? "," : "") << multi[index];
+    out << "],\"power\":" << arena_opponent_power(model, opponent, mode);
+    if (mode == kArenaClassic) {
+        void* cooldown = model.call(arena, "IsOpponentOnCooldown", {opponent});
+        out << ",\"cooldown\":" << (cooldown && model.unbox<bool>(cooldown) ? "true" : "false");
+    }
+    out << '}';
+    return out.str();
+}
+
+// Why the game would not let this opponent be fought now ("" when it would):
+// the checks of the list's own Start button.
+std::string arena_refusal(const ManagedRuntime& model, void* arena, int mode, void* opponent) {
+    if (opponent && model.get<int>(opponent, "Status") == kOpponentWon) return "already_won";
+    void* defence = model.call(arena, mode == kArenaClassic ? "HasDefence" : "get_HasDefence");
+    if (!defence || !model.unbox<bool>(defence)) return "no_defence";
+    if (mode == kArenaClassic) {
+        void* cooldown = opponent ? model.call(arena, "IsOpponentOnCooldown", {opponent}) : nullptr;
+        if (cooldown && model.unbox<bool>(cooldown)) return "opponent_cooldown";
+        // Platinum ranking stage not yet confirmed by a Platinum player: the game asks the
+        // player first (CurrentOpponentContext.NeedToOpenPointStopConfirmOverlay).
+        constexpr int kLeaguePlatinum = 30;  // ArenaLeagueId.Platinum
+        void* stop = model.get<void*>(arena, "PlatinumLeaguePointStop");
+        void* active = stop ? model.call(stop, "get_IsActive") : nullptr;
+        if (active && model.unbox<bool>(active)) {
+            void* confirmed = model.call(stop, "get_ConfirmedPointStop");
+            void* league = model.call(arena, "get_League");
+            if (!(confirmed && model.unbox<bool>(confirmed)) && league && model.unbox<int>(league) == kLeaguePlatinum)
+                return "point_stop";
+        }
+    } else {
+        void* league = model.get<void*>(arena, "League");
+        void* recalculating = league ? model.call(league, "Recalculating") : nullptr;
+        if (recalculating && model.unbox<bool>(recalculating)) return "league_recalculating";
+    }
+    return {};
+}
+
+void capture_arena_state(const BonusRequest& request) {
+    if (!g_shared_state) return;
+    raid::capture::ScopedManagedRoots roots(capture_root_api());
+    const int mode = request.count >= 1 ? request.hero_ids[0] : 0;
+    std::ostringstream output;
+    output << "{\"schema\":1,\"type\":\"arena_state\",\"nonce\":" << request.nonce
+           << ",\"observedAtTick\":" << GetTickCount64() << ",\"mode\":" << mode;
+    auto finish = [&](const char* status, const std::string& reason) {
+        output << ",\"status\":\"" << status << '"';
+        if (!reason.empty()) output << ",\"reason\":\"" << json_escape(reason) << '"';
+        output << '}';
+        publish_shared_json(g_shared_state->team_data, output.str());
+    };
+    if (!roots.ready()) return finish("unavailable", "roots_unavailable");
+    if (mode != kArenaClassic && mode != kArenaTag) return finish("rejected", "bad_request");
+    ManagedRuntime model(GetModuleHandleW(L"GameAssembly.dll"), g_api.domain_get());
+    const char* step = "battle_state";  // named in the reason when the game throws
+    std::ostringstream opponents;
+    int count = 0;
+    try {
+        output << battle_activity_json(read_battle_activity(model));
+        step = "screen";
+        output << ",\"screen\":" << arena_screen_json(model, roots, mode);
+        step = "user";
+        void* user = nullptr;
+        ScopedUserReadGuard guard{user};
+        if (!g_app_model_read_user_method ||
+            !safe_runtime_invoke_nullable_int_none(g_app_model_read_user_method, refresh_app_model_instance(), &user) ||
+            !user)
+            return finish("unavailable", "user_unavailable");
+        step = "arena";
+        void* arena = arena_wrapper(model, user, mode);
+        if (!arena) return finish("unavailable", "arena_unavailable");
+        output << ",\"refusal\":\"" << json_escape(arena_refusal(model, arena, mode, nullptr)) << '"';
+        void* refresh = model.call(arena, mode == kArenaClassic ? "GetFreeRefreshTimeLeft" : "FreeRefreshTimeLeft");
+        const long long ticks = refresh ? model.unbox<long long>(refresh) : 0;  // TimeSpan
+        output << ",\"freeRefreshSeconds\":" << (ticks > 0 ? (ticks + 9999999) / 10000000 : 0);
+        if (mode == kArenaTag) {
+            void* current = model.call(arena, "get_CurrentOpponent");
+            output << ",\"currentOpponent\":" << (current ? model.get<long long>(current, "UserId") : 0);
+        }
+        step = "tokens";
+        void* account = model.call(user, "get_Account");
+        int token = mode == kArenaClassic ? kResourceArenaToken : kResourceArena3x3Token;
+        void* tokens = account ? model.call(account, "ResourceCount", {&token}) : nullptr;
+        output << ",\"tokens\":" << (tokens ? static_cast<long long>(model.unbox<double>(tokens)) : -1);
+        step = "opponents";
+        for (void* opponent : arena_opponents(model, arena, mode)) {
+            if (opponent) opponents << (count++ ? "," : "") << arena_opponent_json(model, opponent, arena, mode);
+        }
+    } catch (const std::exception& error) {
+        return finish("unavailable", std::string(step) + ": " + error.what());
+    }
+    output << ",\"opponents\":[" << opponents.str() << ']';
+    finish("captured", "");
+}
+
+void open_arena_selection(const BonusRequest& request) {
+    if (!g_shared_state) return;
+    raid::capture::ScopedManagedRoots roots(capture_root_api());
+    const int mode = request.count >= 1 ? request.hero_ids[0] : 0;
+    const long long opponent_id = arena_opponent_id(request);
+    std::ostringstream output;
+    output << "{\"schema\":1,\"type\":\"arena_open\",\"nonce\":" << request.nonce
+           << ",\"observedAtTick\":" << GetTickCount64() << ",\"mode\":" << mode << ",\"opponent\":" << opponent_id;
+    auto finish = [&](const char* status, const std::string& reason) {
+        output << ",\"status\":\"" << status << '"';
+        if (!reason.empty()) output << ",\"reason\":\"" << json_escape(reason) << '"';
+        output << '}';
+        publish_shared_json(g_shared_state->team_data, output.str());
+    };
+    if (!roots.ready()) return finish("unavailable", "roots_unavailable");
+    if ((mode != kArenaClassic && mode != kArenaTag) || opponent_id <= 0) return finish("rejected", "bad_request");
+    ManagedRuntime model(GetModuleHandleW(L"GameAssembly.dll"), g_api.domain_get());
+    const char* step = "battle_state";
+    try {
+        if (read_battle_activity(model).active()) return finish("rejected", "in_battle");
+        step = "list";
+        // The opponent's own Start button on the arena list the player sees, never a
+        // team selection opened from elsewhere.
+        void* list = ui_screen(model, roots, mode == kArenaClassic ? kUiArenaList : kUiTagList);
+        if (!list) return finish("rejected", "list_not_open");
+        void* item = arena_list_item(model, list, mode, opponent_id);
+        if (!item || !roots.keep(item)) return finish("rejected", "opponent_gone");
+        void* opponent = model.get<void*>(item, mode == kArenaClassic ? "_opponent" : "_arenaOpponent");
+        if (!opponent) return finish("rejected", "opponent_gone");
+        step = "checks";
+        {
+            void* user = nullptr;
+            ScopedUserReadGuard guard{user};
+            if (!g_app_model_read_user_method ||
+                !safe_runtime_invoke_nullable_int_none(g_app_model_read_user_method, refresh_app_model_instance(), &user) ||
+                !user)
+                return finish("unavailable", "user_unavailable");
+            void* arena = arena_wrapper(model, user, mode);
+            if (!arena) return finish("unavailable", "arena_unavailable");
+            const std::string refusal = arena_refusal(model, arena, mode, opponent);
+            if (!refusal.empty()) return finish("rejected", refusal);
+        }
+        if (mode == kArenaClassic && !property_bool(model, item, "_playable")) return finish("rejected", "not_playable");
+        step = "press";
+        g_arena_open_generation.store(g_arena_selection_generation.load(std::memory_order_acquire),
+                                      std::memory_order_release);
+        // CurrentOpponentContext "OnStartClick" / Arena3x3BattleOpponentItemContext
+        // "StartBattle": the commands the two lists' Start buttons are bound to.
+        if (!press_command(model, item, mode == kArenaClassic ? "OnStartClick" : "StartBattle"))
+            return finish("unavailable", "no_start_command");
+        diagnostic("arena_opponent_start_pressed mode=" + std::to_string(mode));
+        finish("opened", "");
+    } catch (const std::exception& error) {
+        finish("unavailable", std::string(step) + ": " + error.what());
+    }
+}
+
+void start_arena_battle(const BonusRequest& request) {
+    if (!g_shared_state) return;
+    raid::capture::ScopedManagedRoots roots(capture_root_api());
+    const int mode = request.count >= 1 ? request.hero_ids[0] : 0;
+    const long long opponent_id = arena_opponent_id(request);
+    std::ostringstream output;
+    output << "{\"schema\":1,\"type\":\"arena_start\",\"nonce\":" << request.nonce
+           << ",\"observedAtTick\":" << GetTickCount64() << ",\"mode\":" << mode << ",\"opponent\":" << opponent_id;
+    auto finish = [&](const char* status, const std::string& reason) {
+        output << ",\"status\":\"" << status << '"';
+        if (!reason.empty()) output << ",\"reason\":\"" << json_escape(reason) << '"';
+        output << '}';
+        publish_shared_json(g_shared_state->team_data, output.str());
+    };
+    if (!roots.ready()) return finish("unavailable", "roots_unavailable");
+    if ((mode != kArenaClassic && mode != kArenaTag) || opponent_id <= 0) return finish("rejected", "bad_request");
+    ManagedRuntime model(GetModuleHandleW(L"GameAssembly.dll"), g_api.domain_get());
+    const char* step = "battle_state";
+    try {
+        if (read_battle_activity(model).active()) return finish("rejected", "in_battle");
+        step = "dialog";
+        // Only the dialog this request's open produced: a newer OnEnabled than the open.
+        if (g_arena_selection_generation.load(std::memory_order_acquire) <=
+            g_arena_open_generation.load(std::memory_order_acquire))
+            return finish("waiting", "selection_not_open");
+        void* context = capture_root_target(g_arena_selection_root.load(std::memory_order_acquire));
+        if (!context || !roots.keep(context)) return finish("waiting", "selection_not_open");
+        if (g_arena_selection_mode.load(std::memory_order_acquire) != mode ||
+            !object_has_class_name(context, arena_dialog_class(mode)))
+            return finish("rejected", "other_dialog");
+        void* state = model.get<void*>(context, "<CurrentState>k__BackingField");
+        void* opponent = mode == kArenaClassic ? (state ? model.get<void*>(state, "Opponent") : nullptr) : state;
+        if (!opponent || model.get<long long>(opponent, "UserId") != opponent_id)
+            return finish("rejected", "other_opponent");
+        step = "team";
+        void* heroes = model.call(context, "HeroesForBattle");
+        std::vector<int> hero_ids;
+        if (heroes) {
+            const auto length = model.api<std::uintptr_t (*)(void*)>("il2cpp_array_length")(heroes);
+            const auto header = static_cast<std::size_t>(model.api<std::uintptr_t (*)()>("il2cpp_array_object_header_size")());
+            for (std::uintptr_t index = 0; index < length && index < 16; ++index) {
+                const int hero = *reinterpret_cast<int*>(static_cast<unsigned char*>(heroes) + header + index * sizeof(int));
+                if (hero > 0) hero_ids.push_back(hero);
+            }
+        }
+        output << ",\"heroIds\":[";
+        for (std::size_t index = 0; index < hero_ids.size(); ++index) output << (index ? "," : "") << hero_ids[index];
+        output << ']';
+        if (hero_ids.empty()) return finish("rejected", "no_team");
+        if (mode == kArenaTag) {
+            // Three teams, each with a champion (the dialog's own Start checks the same).
+            void* squads = model.get<void*>(context, "_userSquads");
+            void* filled = squads ? model.call(squads, "EachSquadNotEmpty") : nullptr;
+            if (!filled || !model.unbox<bool>(filled)) return finish("rejected", "team_incomplete");
+        }
+        step = "power";
+        // ids[3] == 2: the rule "skip opponents stronger than our team", by the powers the
+        // arena list and the team selection show. A stronger opponent is not fought: the
+        // dialog closes as its back button does (DialogContext.Close: Routing.OpenPrevious).
+        const bool skip_stronger = request.count >= 4 && request.hero_ids[3] == 2;
+        const long long our_power = arena_team_power(model, context, mode);
+        const long long their_power = arena_opponent_power(model, opponent, mode);
+        output << ",\"ourPower\":" << our_power << ",\"opponentPower\":" << their_power;
+        if (skip_stronger && our_power <= 0) return finish("waiting", "power_pending");
+        if (skip_stronger && their_power > our_power) {
+            {
+                ScopedInternalAction internal;
+                model.invoke(model.method(model.object_class(context), "Close", 0), context);
+            }
+            return finish("rejected", "opponent_stronger");
+        }
+        step = "auto_battle";
+        // Arena battles can be fought by hand: the dialog's auto battle must be ticked.
+        void* checkbox = model.get<void*>(context, "_autoBattleCheckbox");
+        void* ticked = checkbox ? model.call(checkbox, "get_AutoBattleSelected") : nullptr;
+        const bool auto_battle = ticked && model.unbox<bool>(ticked);
+        bool quick = false;
+        if (mode == kArenaTag) {
+            void* quick_box = model.get<void*>(context, "_quickBattleCheckbox");
+            void* active = quick_box ? model.call(quick_box, "get_Active") : nullptr;
+            quick = active && model.unbox<bool>(active);
+        }
+        step = "price";
+        void* price = model.call(context, "get_StartPrice");
+        int affordable = 0;
+        bool gems = false, quick_explained = true;
+        std::string refusal;
+        {
+            void* user = nullptr;
+            ScopedUserReadGuard guard{user};
+            if (!g_app_model_read_user_method ||
+                !safe_runtime_invoke_nullable_int_none(g_app_model_read_user_method, refresh_app_model_instance(), &user) ||
+                !user)
+                return finish("unavailable", "user_unavailable");
+            step = "affordable";
+            void* account = model.call(user, "get_Account");
+            if (account && price) {
+                affordable = 100;
+                for (const auto& [type, slot] : dictionary_slots(model, model.get<void*>(price, "RawValues"), 64)) {
+                    const double need = *reinterpret_cast<double*>(slot);
+                    if (need <= 0) continue;
+                    if (type == kResourceGem) gems = true;
+                    int resource = type;
+                    void* have = model.call(account, "ResourceCount", {&resource});
+                    const double amount = have ? model.unbox<double>(have) : 0.0;
+                    affordable = std::min(affordable, amount > 0 ? static_cast<int>(amount / need) : 0);
+                }
+            }
+            step = "account_checks";
+            void* arena = arena_wrapper(model, user, mode);
+            if (!arena) return finish("unavailable", "arena_unavailable");
+            refusal = arena_refusal(model, arena, mode, opponent);
+            if (mode == kArenaTag && quick) {
+                // The first quick battle opens the game's explanation instead of starting.
+                void* explained = model.call(arena, "get_QuickBattleDontExplainConfirmed");
+                quick_explained = explained && model.unbox<bool>(explained);
+            }
+        }
+        output << ",\"affordable\":" << affordable;
+        if (gems) return finish("rejected", "price_needs_gems");
+        if (!refusal.empty()) return finish("rejected", refusal);
+        if (!auto_battle) return finish("rejected", "auto_battle_off");
+        if (!quick_explained) return finish("rejected", "quick_battle_confirm");
+        if (affordable < 1) return finish("rejected", "not_enough_tokens");
+        if (!property_bool(model, context, "BattleButtonEnabled")) return finish("rejected", "start_disabled");
+        step = "start";
+        // The dialog's Start button (command "StartBattle"), pressed only after the
+        // checks above: with the tokens there, its refill offer never shows.
+        if (!press_command(model, context, "StartBattle")) return finish("unavailable", "no_start_command");
+        diagnostic("arena_battle_started mode=" + std::to_string(mode) + " heroes=" + std::to_string(hero_ids.size()));
+        finish("submitted", "");
+    } catch (const std::exception& error) {
+        finish("unavailable", std::string(step) + ": " + error.what());
+    }
+}
+
+// 14 arena_ui: the screens around the arena list, one step at a time as a player
+// moves through them. ids[0] the arena, ids[1] the step:
+//   1 continue  the result screen's own button: Classic Arena's Continue (first the
+//               points page, then back to the list), Tag Team Arena's close on its
+//               result screen and then on its reward screen
+//   2 list      open the arena's list as the arena map's entry does
+//               (ArenaMapItemContext.OnClick: Routing.Open(ArenaDialog | Arena3x3Dialog))
+void arena_ui_step(const BonusRequest& request) {
+    if (!g_shared_state) return;
+    raid::capture::ScopedManagedRoots roots(capture_root_api());
+    const int mode = request.count >= 1 ? request.hero_ids[0] : 0;
+    const int action = request.count >= 2 ? request.hero_ids[1] : 0;
+    std::ostringstream output;
+    output << "{\"schema\":1,\"type\":\"arena_ui\",\"nonce\":" << request.nonce
+           << ",\"observedAtTick\":" << GetTickCount64() << ",\"mode\":" << mode << ",\"action\":" << action;
+    auto finish = [&](const char* status, const std::string& reason) {
+        output << ",\"status\":\"" << status << '"';
+        if (!reason.empty()) output << ",\"reason\":\"" << json_escape(reason) << '"';
+        output << '}';
+        publish_shared_json(g_shared_state->team_data, output.str());
+    };
+    if (!roots.ready()) return finish("unavailable", "roots_unavailable");
+    if ((mode != kArenaClassic && mode != kArenaTag) || action < 1 || action > 3) return finish("rejected", "bad_request");
+    ManagedRuntime model(GetModuleHandleW(L"GameAssembly.dll"), g_api.domain_get());
+    const char* step = "battle_state";
+    try {
+        if (read_battle_activity(model).active()) return finish("rejected", "in_battle");
+        if (action == 1) {
+            step = "continue";
+            void* reward = mode == kArenaTag ? ui_screen(model, roots, kUiTagReward) : nullptr;
+            void* result = reward ? nullptr : ui_screen(model, roots, mode == kArenaClassic ? kUiArenaResult : kUiTagResult);
+            if (!reward && !result) return finish("rejected", "no_result");
+            const char* command = mode == kArenaClassic ? "OnContinueClick" : "Close";
+            if (!press_command(model, reward ? reward : result, command)) return finish("unavailable", "no_continue_command");
+            diagnostic(std::string("arena_result_continue mode=") + std::to_string(mode) + (reward ? " reward" : " result"));
+            return finish("pressed", "");
+        }
+        if (action == 3) {
+            // The list's own refresh button, as a player taps it, and only while the list
+            // offers it free (a paid refresh costs gems): the button's free flag and the
+            // free refresh command's own test (static IsFree) must both say so.
+            step = "refresh";
+            void* list = ui_screen(model, roots, mode == kArenaClassic ? kUiArenaList : kUiTagList);
+            if (!list) return finish("rejected", "list_not_open");
+            void* tab = arena_battle_tab(model, list, mode);
+            if (!tab || !roots.keep(tab)) return finish("unavailable", "no_battle_tab");
+            if (!property_bool(model, tab, "_freeRefreshAvailable")) return finish("rejected", "not_free");
+            void* command_class = model.klass_anywhere("Client.Model.Gameplay.Battle.Commands",
+                                                       mode == kArenaClassic ? "FreeRefreshArenaOpponentsCmd"
+                                                                             : "FreeRefreshArena3x3OpponentsCmd");
+            {
+                void* user = nullptr;
+                ScopedUserReadGuard guard{user};
+                if (!g_app_model_read_user_method ||
+                    !safe_runtime_invoke_nullable_int_none(g_app_model_read_user_method, refresh_app_model_instance(), &user) ||
+                    !user)
+                    return finish("unavailable", "user_unavailable");
+                void* arena = arena_wrapper(model, user, mode);
+                if (!arena) return finish("unavailable", "arena_unavailable");
+                void* due = model.invoke(model.method(command_class, "IsFree", 1), nullptr, {arena});
+                if (!due || !model.unbox<bool>(due)) return finish("rejected", "not_free");
+            }
+            const char* handler = mode == kArenaClassic ? "OnRefreshClick" : "RefreshClick";
+            if (!press_command(model, tab, handler) && !press_handler(model, tab, handler))
+                return finish("unavailable", std::string("no_handler_") + handler);
+            diagnostic("arena_refresh_pressed mode=" + std::to_string(mode));
+            return finish("pressed", "");
+        }
+        step = "list";
+        if (ui_screen(model, roots, mode == kArenaClassic ? kUiArenaList : kUiTagList)) return finish("opened", "already_open");
+        void* view_model = model.klass_anywhere("Client.ViewModel", "AppViewModel");
+        void* routing = model.invoke(model.method(view_model, "get_Routing", 0), nullptr);
+        if (!routing) return finish("unavailable", "routing_unavailable");
+        int key = mode == kArenaClassic ? kViewArenaDialog : kViewArena3x3Dialog;
+        {
+            ScopedInternalAction internal;
+            model.invoke(model.method(model.object_class(routing), "Open", 2), routing, {&key, nullptr});
+        }
+        diagnostic("arena_list_open mode=" + std::to_string(mode));
+        finish("opened", "");
+    } catch (const std::exception& error) {
+        finish("unavailable", std::string(step) + ": " + error.what());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Moving through the game's screens one button at a time, as a player does:
+// the village's Battle button, the battle menu, the arena map, the dungeon and
+// campaign maps, a region's stage list, a result screen's buttons.
+//   15 ui_state  which tracked screens show (and for how long), the stage list
+//                that shows, the maps' difficulty, whether a PvE result screen's
+//                buttons are still blocked by its animations
+//   16 ui_press  ids[0] the button, ids[1] its argument (see kUiPress*)
+// ---------------------------------------------------------------------------
+constexpr int kUiPressVillageBattle = 1;   // village HUD: Battle (BattleMapButtonContext "WorldMapClick")
+constexpr int kUiPressMenuCampaign = 2;    // battle menu: Campaign ("OnClick")
+constexpr int kUiPressMenuDungeons = 3;    // battle menu: Dungeons ("OnClick")
+constexpr int kUiPressMenuArena = 4;       // battle menu: Arena ("OnClick")
+constexpr int kUiPressArenaEntry = 5;      // arena map: Classic (1) or Tag Team (2) ("OnClick")
+constexpr int kUiPressDungeonRegion = 6;   // dungeon map: the dungeon of region ids[1] ("OnClick")
+constexpr int kUiPressCampaignRegion = 7;  // campaign map: the region ids[1] ("OnClick")
+constexpr int kUiPressStage = 8;           // a stage list: the stage ids[1] ("OnClick": its team selection)
+constexpr int kUiPressDifficulty = 9;      // the campaign map's or a dungeon's difficulty ids[1] (1 Normal .. 4)
+constexpr int kUiPressPveRestart = 10;     // PvE result: Replay ("OnRestartPressed")
+constexpr int kUiPressPveLobby = 11;       // PvE result: Village ("OnLobbyPressed")
+constexpr int kUiPressPveWorld = 12;       // PvE result: Map ("OnWorldPressed")
+constexpr int kUiPressClose = 13;          // the screen kind ids[1]: its back button ("Close")
+constexpr int kUiPressVillageBuilding = 14;   // village: building ids[1] (1 Portal, 2 Market, 3 Tavern, 4 Forge)
+constexpr int kUiPressShard = 15;             // portal: select the shard type ids[1] (ShardItemContext "OnClick")
+constexpr int kUiPressSummonOne = 16;         // portal: summon one with the selected shard ids[1] ("SingleSummon")
+constexpr int kUiPressMarketBuy = 17;         // market: buy the item ids[1] (MarketSlotContext "BuyItem")
+constexpr int kUiPressConfirmMarketBuy = 18;  // the market's purchase question: its buy button
+constexpr int kResourceSilver = 2;            // ResourceTypeId.Silver
+constexpr int kUiPressMenuFactionWars = 19;   // battle menu: Faction Wars ("OnClick")
+constexpr int kUiPressFwRegion = 20;          // Faction Wars map: the crypt of region ids[1] ("OnClick")
+constexpr int kUiPressSummonLocation = 21;   // portal: summon to ids[1] (1 the roster, 2 the Vault): its switch
+constexpr int kUiPressVaultConfirm = 22;     // the game's notice on summoning to the Vault: Continue
+constexpr int kUiPressMarketHeroBuy = 23;    // a market champion's page: Get, for the market item ids[1]
+constexpr int kUiPressHome = 24;             // straight to the village (the routing), from any screen
+constexpr int kUiPressTavernTab = 25;        // the tavern: its tab ids[1] (TavernTabsType; 3 Ascend)
+constexpr int kUiPressOpenMixer = 26;        // the tavern's Ascend tab: the potion mixer button
+constexpr int kUiPressMixerRecipe = 27;      // the potion mixer: the ingredient potion ids[1] (ResourceTypeId; makes the next grade)
+constexpr int kUiPressMix = 28;              // the potion mixer: Mix, one of the selected potion ids[1]
+constexpr int kUiPressTavernHero = 29;       // the tavern's Level Up tab: champion ids[1] as the one to level
+constexpr int kUiPressTavernBrew = 30;       // the tavern's Level Up tab: one XP brew ids[1] (BlackMarketItemId)
+constexpr int kUiPressLevelUp = 31;          // the tavern's Level Up tab: Level Up, with one XP brew only
+constexpr int kUiPressTavernDeselect = 32;   // the tavern: the chosen champion's slot, emptied
+constexpr int kUiPressLevelUpDone = 33;      // the tavern: the level-up result, clicked away
+constexpr int kUiPressArtifactOpen = 34;     // the Power Up screen of artifact ids[1] (0: the cheapest free piece)
+constexpr int kUiPressArtifactPowerUp = 35;  // the Power Up screen: one upgrade attempt of artifact ids[1], for silver
+constexpr int kUiPressArtifactSell = 36;     // the Power Up screen: Sell, for artifact ids[1], only a junk piece
+constexpr int kUiPressConfirmSell = 37;      // the game's question on that sale: its sell button
+constexpr int kUiPressAscendSlider = 38;     // the tavern's Ascend tab: its step slider to ids[1] (0 one step, 1 all)
+constexpr int kUiPressAscend = 39;           // the tavern's Ascend tab: Ascend, the slider at ids[1] (0 one step, 1 all)
+constexpr int kUiPressForgeSet = 40;         // the forge: the set ids[1] in its list
+constexpr int kUiPressForgeRank = 41;        // the forge: the star range ids[1] (OutputRankVariationId 10, 20, 30)
+constexpr int kUiPressForgeBoosterSlot = 42; // the forge: the booster slot of charm type ids[1] (opens its boosters)
+constexpr int kUiPressForgeBooster = 43;     // the forge's boosters: booster ids[1] (BlackMarketItemId) put in
+constexpr int kUiPressForgeBoosterOff = 44;  // the forge's boosters: booster ids[1] taken out
+constexpr int kUiPressForgeCraft = 45;       // the forge: Craft, one piece of recipe ids[1] with ids[2] boosters
+constexpr int kUiPressForgeBoostersBack = 46; // the forge's boosters: back to the sets
+constexpr int kUiPressPrizeBuy = 47;         // the item window of a market item: Get, at exactly ids[1] silver
+constexpr int kUiPressMixerOne = 48;         // the potion mixer: its slider from 0 to one mix of potion ids[1] (its +)
+constexpr int kOpenEnergy = 49, kInboxEnergy = 50, kGemEnergy = 51, kCloseEnergy = 52;
+constexpr int kPiecesAny = 0, kPiecesArtifacts = 1, kPiecesAccessories = 2, kPiecesJunk = 3;  // ARTIFACT_OPEN ids[2]
+constexpr int kJunkMaxRank = 3;              // a piece the run may sell: never upgraded, at most 3 stars,
+constexpr int kJunkMaxRarity = 3;            // at most Rare (ItemRarity), worn by no champion, in no preset
+constexpr int kMixerPotions = 1;             // OrbsMixerOverlay RequestSource.Potion
+constexpr int kTavernLevelUpTab = 0;         // TavernTabsType.LevelUp
+constexpr int kTavernAscendTab = 3;          // TavernTabsType.Ascend
+constexpr int kTavernItemHero = 1;           // ItemTypeId.Hero (the tavern list: champions and brews)
+constexpr int kTavernItemBrew = 2;           // ItemTypeId.Bmi
+constexpr int kSelectedAsMaterial = 1;       // DevelopmentItemSelectionType.AsMaterial
+constexpr int kBrewFirst = 5501;             // BlackMarketItemId.HeroLevelUpItemMagic .. Force, Spirit, Void,
+constexpr int kBrewLast = 5505;              // HeroLevelUpItemRandom (XP Brew); never 5506, the XP Barrel
+constexpr int kViewArtifactPowerUp = 1048;   // ViewKey.ArtifactPowerUpOverlay
+constexpr int kArtifactMaxLevel = 16;
+
+const char* const kUiScreenNames[kUiScreens] = {
+    "arenaList", "tagList", "arenaResult", "tagResult", "tagReward", "village", "battleMenu", "arenaMap",
+    "dungeonMap", "dungeonStages", "campaignMap", "campaignHud", "campaignStages", "campaignResult",
+    "dungeonResult", "ascendResult", "pveSelection", "dungeonHud", "tagDialog", "arenaHud",
+    "villageMain", "portal", "market", "messageBox", "summonResult", "fwMap", "fwHud", "fwStages",
+    "fwResult", "fwSelection", "shop", "tavern", "heroInfo", "vaultConfirm", "buySlots", "mixer",
+    "artifactUpgrade", "forge", "forgeCraft", "prizeInfo", "towerMap", "towerHud", "towerSelection", "towerResult",
+    "autoBattle", "backgroundStatus", "autoBattleRewards", "backgroundRewards"};
+
+constexpr const char* kDungeonRegionFields[] = {
+    "_hallOfMagicRegionItem", "_hallOfLightRegionItem", "_hallOfWindRegionItem", "_hallOfFireRegionItem",
+    "_hallOfWaterRegionItem", "_dragonsLairRegionItem", "_fireGolemRegionItem", "_iceGolemRegionItem",
+    "_spiderCaveRegionItem", "_minotaurCaveRegionItem", "_doubleAscendRegionItem", "_artifactAscendRegionItem",
+    "_accessoryAscendRegionItem", "_eventDungeonRegionItem"};
+
+// A delegate's method name (nullptr: none).
+const char* delegate_method_name(const ManagedRuntime& model, void* call) {
+    const MethodInfo* method = call && model.has_field(call, "method") ? model.get<const MethodInfo*>(call, "method") : nullptr;
+    return method ? g_api.method_get_name(method) : nullptr;
+}
+
+// Whether a message box button's click runs code of the named method: its own lambda
+// (e.g. <OnBuyItem>b__0), or the callback a shared question box was opened with (12.00:
+// the sale question is ResourceUtils.OpenResourceConfirmationMessageBox, whose OK button
+// runs <OpenResourceConfirmationMessageBox>b__1 and that one the callback it captured).
+// The callback a shared question box's button runs (nullptr: none).
+void* button_callback(const ManagedRuntime& model, void* button) {
+    void* click = button && model.has_field(button, "_onClick") ? model.get<void*>(button, "_onClick") : nullptr;
+    void* target = click && model.has_field(click, "m_target") ? model.get<void*>(click, "m_target") : nullptr;
+    return target && model.has_field(target, "callback") ? model.get<void*>(target, "callback") : nullptr;
+}
+
+bool button_runs(const ManagedRuntime& model, void* button, const char* origin) {
+    void* click = button && model.has_field(button, "_onClick") ? model.get<void*>(button, "_onClick") : nullptr;
+    const char* name = delegate_method_name(model, click);
+    if (!name) return false;
+    if (std::strstr(name, origin)) return true;
+    const char* inner = delegate_method_name(model, button_callback(model, button));
+    return inner && std::strstr(inner, origin);
+}
+
+// 12.00: Sell on the Power Up screen goes through ArtifactExtensions.Sell, whose question box
+// runs <SellConfirmationCallback>b__N of a closure holding the artifact (directly, or through
+// CS$<>8__locals1). The sale's OK button and the artifact it sells; {nullptr, 0}: none, or more
+// than one such button.
+struct SaleQuestion { void* button = nullptr; int artifact = 0; };
+SaleQuestion sale_question(const ManagedRuntime& model, void* box) {
+    SaleQuestion found;
+    int matching = 0;
+    void* entries = box ? model.get<void*>(box, "_buttons") : nullptr;
+    for (void* button : managed_items(model, entries ? model.get<void*>(entries, "_list") : nullptr, 8)) {
+        void* callback = button_callback(model, button);
+        const char* name = delegate_method_name(model, callback);
+        if (!name || !std::strstr(name, "SellConfirmationCallback")) continue;
+        ++matching;
+        void* closure = model.has_field(callback, "m_target") ? model.get<void*>(callback, "m_target") : nullptr;
+        if (closure && !model.has_field(closure, "artifact") && model.has_field(closure, "CS$<>8__locals1"))
+            closure = model.get<void*>(closure, "CS$<>8__locals1");
+        void* artifact = closure && model.has_field(closure, "artifact") ? model.get<void*>(closure, "artifact") : nullptr;
+        found = {button, artifact && model.has_field(artifact, "_id") ? model.get<int>(artifact, "_id") : 0};
+    }
+    return matching == 1 && found.artifact > 0 ? found : SaleQuestion{};
+}
+
+// A message box's button whose click runs code of the named method: the question that
+// code asked, never another.
+void* message_box_button(const ManagedRuntime& model, void* box, const char* origin) {
+    void* entries = box ? model.get<void*>(box, "_buttons") : nullptr;
+    for (void* button : managed_items(model, entries ? model.get<void*>(entries, "_list") : nullptr, 8))
+        if (button_runs(model, button, origin)) return button;
+    return nullptr;
+}
+
+// A market item's price by currency (MagicShopItem.Price.RawValues).
+struct ShopPrice { double silver = 0, gems = 0, other = 0; };
+ShopPrice shop_item_price(const ManagedRuntime& model, void* item) {
+    ShopPrice price;
+    void* resources = item ? model.get<void*>(item, "Price") : nullptr;
+    if (!resources) return price;
+    for (const auto& [type, value] : dictionary_slots(model, model.get<void*>(resources, "RawValues"), 16)) {
+        const double amount = *reinterpret_cast<double*>(value);
+        (type == kResourceSilver ? price.silver : type == kResourceGem ? price.gems : price.other) += amount;
+    }
+    return price;
+}
+
+// A Resources value as {"type":amount,...}, and its first type (0: none).
+std::string resources_json(const ManagedRuntime& model, void* resources) {
+    std::ostringstream out;
+    out << '{';
+    int count = 0;
+    if (resources)
+        for (const auto& [type, value] : dictionary_slots(model, model.get<void*>(resources, "RawValues"), 16))
+            out << (count++ ? "," : "") << '"' << type << "\":" << static_cast<long long>(*reinterpret_cast<double*>(value));
+    out << '}';
+    return out.str();
+}
+
+int resources_first(const ManagedRuntime& model, void* resources) {
+    if (resources)
+        for (const auto& [type, value] : dictionary_slots(model, model.get<void*>(resources, "RawValues"), 16))
+            return type;
+    return 0;
+}
+
+// The potion mixer's request source (1 potions; 2, 3 the artifact mixers), -1 unread.
+int mixer_source(const ManagedRuntime& model, void* mixer) {
+    if (!mixer || !model.has_field(mixer, "<CurrentState>k__BackingField")) return -1;
+    void* state = model.get<void*>(mixer, "<CurrentState>k__BackingField");
+    return state ? model.get<int>(state, "RequestSource") : -1;
+}
+
+// The account (UserReadGuard) for one read, released when it ends; user is null when the game has
+// none. Never kept across a press: the game's own commands write to the account.
+struct AccountRead {
+    void* user = nullptr;
+    ScopedUserReadGuard guard{user};
+    AccountRead() {
+        if (!g_app_model_read_user_method ||
+            !safe_runtime_invoke_nullable_int_none(g_app_model_read_user_method, refresh_app_model_instance(), &user))
+            user = nullptr;
+    }
+    AccountRead(const AccountRead&) = delete;
+    AccountRead& operator=(const AccountRead&) = delete;
+};
+
+// The account's amount of a resource (UserAccount.Resources), -1 when unread.
+long long account_resource(const ManagedRuntime& model, void* user, int type) {
+    void* account = user ? model.call(user, "get_Account") : nullptr;
+    void* data = account ? model.get<void*>(account, "AccountData") : nullptr;
+    void* resources = data ? model.get<void*>(data, "Resources") : nullptr;
+    if (!resources) return -1;
+    // Every resource the account ever had (potions, forge materials, keys...): well over 64 on a
+    // grown account, and a dictionary over the limit reads as empty (0 silver, 0 materials, 2026-12-11).
+    for (const auto& [kind, value] : dictionary_slots(model, model.get<void*>(resources, "RawValues"), 8192))
+        if (kind == type) return static_cast<long long>(*reinterpret_cast<double*>(value));
+    return 0;
+}
+
+// A champion's affinity (HeroType.DefaultElement: 1 Magic, 2 Force, 3 Spirit, 4 Void), 0 unread.
+int hero_element(const ManagedRuntime& model, void* hero) {
+    void* type = hero ? model.call(hero, "get_Type") : nullptr;
+    void* element = type ? model.call(type, "get_DefaultElement") : nullptr;
+    return element ? model.unbox<int>(element) : 0;
+}
+
+// A champion's ascension (HeroType.AscendLevel), -1 unread.
+int hero_ascension(const ManagedRuntime& model, void* hero) {
+    void* type = hero ? model.call(hero, "get_Type") : nullptr;
+    void* level = type ? model.call(type, "get_AscendLevel") : nullptr;
+    return level ? model.unbox<int>(level) : -1;
+}
+
+// A champion as the tavern lists it: [id, rank, level, ascension, rarity].
+std::string tavern_hero_row(const ManagedRuntime& model, void* hero) {
+    void* type = model.call(hero, "get_Type");
+    void* ascension = type ? model.call(type, "get_AscendLevel") : nullptr;
+    std::ostringstream out;
+    out << '[' << model.get<int>(hero, "Id") << ',' << model.get<int>(hero, "Grade") << ',' << model.get<int>(hero, "Level")
+        << ',' << (ascension ? model.unbox<int>(ascension) : -1) << ',' << (type ? model.get<int>(type, "Rarity") : 0) << ']';
+    return out.str();
+}
+
+// The Ascend tab's price for the slider's step: [[ResourceTypeId, count, held enough], ...]
+// (RequiredItemContext), and whether it is potions and silver only, all held.
+std::string ascend_required_json(const ManagedRuntime& model, void* ascend) {
+    void* entries = model.get<void*>(ascend, "_requiredEssences");
+    std::ostringstream out;
+    out << '[';
+    int count = 0;
+    for (void* item : managed_items(model, entries ? model.get<void*>(entries, "_list") : nullptr, 16)) {
+        if (!item) continue;
+        out << (count++ ? "," : "") << '[' << model.get<int>(item, "_resourceTypeId") << ','
+            << property_int(model, item, "_requiredCount") << ',' << (property_bool(model, item, "_isEnough") ? 1 : 0) << ']';
+    }
+    out << ']';
+    return out.str();
+}
+
+bool ascend_price_payable(const ManagedRuntime& model, void* ascend) {
+    void* entries = model.get<void*>(ascend, "_requiredEssences");
+    int count = 0;
+    for (void* item : managed_items(model, entries ? model.get<void*>(entries, "_list") : nullptr, 16)) {
+        if (!item) continue;
+        const int type = model.get<int>(item, "_resourceTypeId");
+        if (type != kResourceSilver && (type < 101 || type > 143)) return false;  // potions and silver only
+        if (!property_bool(model, item, "_isEnough")) return false;
+        ++count;
+    }
+    return count > 0;
+}
+
+bool hero_max_level(const ManagedRuntime& model, void* hero) {
+    return model.get<int>(hero, "Level") >= model.get<int>(hero, "Grade") * 10;  // 10 a star
+}
+
+// The tavern's Level Up tab, the champion chosen to level, and the tavern's list
+// (HeroesDevelopmentDialogContext._heroes: the brews, then the champions).
+void* tavern_level_up(const ManagedRuntime& model, void* tavern) {
+    return model.has_field(tavern, "<LevelUpTab>k__BackingField")
+        ? model.get<void*>(tavern, "<LevelUpTab>k__BackingField") : nullptr;
+}
+
+void* tavern_main_hero(const ManagedRuntime& model, void* tavern) {
+    return model.has_field(tavern, "<MainHero>k__BackingField")
+        ? model.get<void*>(tavern, "<MainHero>k__BackingField") : nullptr;
+}
+
+// The tavern's two lists: _heroes (champions only, shown before a champion is chosen) and
+// _heroesWithMaterials (the brews, then the champions: shown once one is chosen). The brews are
+// only in the second (2026-12-11, test account C: brews read as none from _heroes alone).
+int tavern_item_type(const ManagedRuntime& model, void* item);
+
+std::vector<void*> tavern_items(const ManagedRuntime& model, void* tavern) {
+    std::vector<void*> items, heroes;
+    for (const char* name : {"_heroes", "_heroesWithMaterials"}) {  // a champion's own tile first
+        if (!model.has_field(tavern, name)) continue;
+        void* entries = model.get<void*>(tavern, name);
+        for (void* item : managed_items(model, entries ? model.get<void*>(entries, "_list") : nullptr, 4000)) {
+            if (!item || std::find(items.begin(), items.end(), item) != items.end()) continue;
+            if (tavern_item_type(model, item) == 1) {  // ItemTypeId.Hero: each champion once
+                void* hero = model.get<void*>(item, "<Hero>k__BackingField");
+                if (hero && std::find(heroes.begin(), heroes.end(), hero) != heroes.end()) continue;
+                heroes.push_back(hero);
+            }
+            items.push_back(item);
+        }
+    }
+    return items;
+}
+
+int tavern_item_type(const ManagedRuntime& model, void* item) {
+    return model.get<int>(item, "<Type>k__BackingField");
+}
+
+// A brew tile's BlackMarketItemId (0: none).
+int tavern_item_brew(void* item) {
+    bool has = false;
+    std::int32_t id = 0;
+    return read_nullable_int_field(item, "<BlackMarketItemId>k__BackingField", has, id) && has ? id : 0;
+}
+
+// A brew tile's bottles: held, and chosen as material (its StackableItem).
+std::pair<int, int> tavern_stack(const ManagedRuntime& model, void* item) {
+    void* context = model.get<void*>(item, "_stackableItem");
+    void* stack = context ? model.get<void*>(context, "_stack") : nullptr;
+    if (!stack) return {0, 0};
+    return {model.get<int>(stack, "<TotalCount>k__BackingField"), model.get<int>(stack, "<SelectedCount>k__BackingField")};
+}
+
+// What is chosen as material: XP brew bottles, other items, champions. The run only ever chooses
+// one XP brew; a level-up with anything else chosen is refused.
+struct TavernMaterials { int brews = 0, other_items = 0, heroes = 0; };
+TavernMaterials tavern_materials(const ManagedRuntime& model, void* tavern) {
+    TavernMaterials chosen;
+    for (void* item : tavern_items(model, tavern)) {
+        if (!item) continue;
+        if (tavern_item_type(model, item) == kTavernItemBrew) {
+            const int bottles = (std::max)(0, tavern_stack(model, item).second);
+            const int brew = tavern_item_brew(item);
+            (brew >= kBrewFirst && brew <= kBrewLast ? chosen.brews : chosen.other_items) += bottles;
+        } else if (model.get<int>(item, "<SelectionState>k__BackingField") == kSelectedAsMaterial) {
+            ++chosen.heroes;
+        }
+    }
+    return chosen;
+}
+
+// The account's artifacts and accessories (UserArtifactData.Artifacts) and the ids its champions
+// wear (ArtifactDataByHeroId: every champion's, the Vault's too).
+struct ArtifactPool {
+    std::vector<void*> items;
+    std::vector<int> worn;
+    std::size_t cached = 0, listed = 0, updated = 0, deleted = 0;  // where the pieces came from (diagnostics)
+};
+ArtifactPool artifact_pool(const ManagedRuntime& model, void* user) {
+    ArtifactPool pool;
+    void* equipment = user ? model.call(user, "get_Equipment") : nullptr;
+    void* data = equipment ? model.get<void*>(equipment, "ArtifactData") : nullptr;
+    if (!data) return pool;
+    // The pieces: the client's own store of every piece (ArtifactStorageResolver._implementation, an
+    // ExternalArtifactsStorage: _cachedArtifacts._artifacts by id; the account data's Artifacts list
+    // is empty on the client, 2026-12-11 test account C: 0 listed, 10 updated), the base list, each newer
+    // copy in UpdatedArtifacts (new and changed pieces), less the deleted ids.
+    std::map<int, void*> by_id;
+    try {
+        void* resolver = model.klass_anywhere("SharedModel.Meta.Artifacts.ArtifactStorage", "ArtifactStorageResolver");
+        void* storage = resolver ? model.get_static<void*>(resolver, "_implementation") : nullptr;
+        void* cache = storage && model.has_field(storage, "_cachedArtifacts") ? model.get<void*>(storage, "_cachedArtifacts") : nullptr;
+        for (const auto& [id, value] : dictionary_slots(model, cache ? model.get<void*>(cache, "_artifacts") : nullptr, 100000)) {
+            if (void* artifact = *reinterpret_cast<void**>(value)) {
+                by_id[id] = artifact;
+                ++pool.cached;
+            }
+        }
+    } catch (const std::exception&) {
+        // an older client without the store: the account data's lists below
+    }
+    for (void* artifact : managed_items(model, model.get<void*>(data, "Artifacts"), 20000)) {
+        if (!artifact) continue;
+        by_id[model.get<int>(artifact, "_id")] = artifact;
+        ++pool.listed;
+    }
+    for (const auto& [id, value] : dictionary_slots(model, model.get<void*>(data, "UpdatedArtifacts"), 20000)) {
+        if (void* artifact = *reinterpret_cast<void**>(value)) {
+            by_id[id] = artifact;
+            ++pool.updated;
+        }
+    }
+    void* deleted = model.get<void*>(data, "DeletedArtifactIds");
+    if (deleted && model.has_field(deleted, "_items") && model.has_field(deleted, "_size")) {
+        void* array = model.get<void*>(deleted, "_items");
+        const int size = model.get<int>(deleted, "_size");
+        const auto header = static_cast<std::size_t>(model.api<std::uintptr_t (*)()>("il2cpp_array_object_header_size")());
+        for (int index = 0; array && index < size && index < 20000; ++index) {
+            by_id.erase(reinterpret_cast<const std::int32_t*>(static_cast<unsigned char*>(array) + header)[index]);
+            ++pool.deleted;
+        }
+    }
+    for (const auto& [id, artifact] : by_id) pool.items.push_back(artifact);
+    for (const auto& [hero, value] : dictionary_slots(model, model.get<void*>(data, "ArtifactDataByHeroId"), 20000)) {
+        void* gear = *reinterpret_cast<void**>(value);
+        void* by_kind = gear ? model.get<void*>(gear, "ArtifactIdByKind") : nullptr;
+        for (const auto& [kind, id] : dictionary_slots(model, by_kind, 64)) pool.worn.push_back(*reinterpret_cast<int*>(id));
+    }
+    std::sort(pool.worn.begin(), pool.worn.end());
+    return pool;
+}
+
+// Whether no champion wears the piece (its own flag and the champions' gear both say so).
+bool artifact_free(const ManagedRuntime& model, const ArtifactPool& pool, void* artifact) {
+    return artifact && !model.get<bool>(artifact, "_isActivated")
+        && !std::binary_search(pool.worn.begin(), pool.worn.end(), model.get<int>(artifact, "_id"));
+}
+
+void* artifact_by_id(const ManagedRuntime& model, const ArtifactPool& pool, int id) {
+    for (void* artifact : pool.items)
+        if (artifact && model.get<int>(artifact, "_id") == id) return artifact;
+    return nullptr;
+}
+
+bool artifact_is_accessory(const ManagedRuntime& model, void* artifact) {
+    return model.get<int>(artifact, "_kindId") >= 7;  // ArtifactKindId Ring, Cloak, Banner
+}
+
+// Whether a piece is in one of the account's presets or on trial in the checkroom (true when unread).
+bool artifact_kept(const ManagedRuntime& model, void* user, int id) {
+    void* equipment = user ? model.call(user, "get_Equipment") : nullptr;
+    void* checkroom = equipment ? model.call(equipment, "get_Checkroom") : nullptr;
+    if (!checkroom) return true;
+    void* checking = model.call(checkroom, "ArtifactIsChecking", {&id});
+    if (!checking || model.unbox<bool>(checking)) return true;
+    void* presets = model.call(checkroom, "get_ArtifactPresets");
+    void* by_hero = presets ? model.call(presets, "PresetsIndexByArtifact", {&id}) : nullptr;
+    return !presets || (by_hero && !dictionary_slots(model, by_hero, 4096).empty());
+}
+
+// A piece the run may sell (5366003, the rule of 2026-12-09): worn by no champion, never upgraded,
+// at most 3 stars and Rare, in no preset, not on trial.
+bool artifact_junk(const ManagedRuntime& model, const ArtifactPool& pool, void* user, void* artifact) {
+    return artifact_free(model, pool, artifact) && !model.get<bool>(artifact, "<ReadOnly>k__BackingField")
+        && model.get<int>(artifact, "_level") == 0 && model.get<int>(artifact, "_rankId") <= kJunkMaxRank
+        && model.get<int>(artifact, "_rarityId") <= kJunkMaxRarity
+        && !artifact_kept(model, user, model.get<int>(artifact, "_id"));
+}
+
+// The cheapest piece for a quest (the user's rule of 2026-12-09), worn by no champion:
+// - to upgrade: below the top level; the lowest rank, then the lowest level, then the lowest rarity;
+// - to a quest's level (`toward`): below it; the lowest rank, then the fewest levels to go;
+// - to sell (kPiecesJunk): a junk piece, the lowest rank, then the lowest rarity.
+// `pieces` keeps artifacts or accessories only.
+void* cheapest_free_artifact(const ManagedRuntime& model, const ArtifactPool& pool, void* user, int pieces = kPiecesAny,
+                             int toward = 0) {
+    const int top = toward > 0 && toward <= kArtifactMaxLevel ? toward : kArtifactMaxLevel;
+    std::vector<std::pair<std::tuple<int, int, int, int>, void*>> candidates;
+    for (void* artifact : pool.items) {
+        if (!artifact_free(model, pool, artifact) || model.get<bool>(artifact, "<ReadOnly>k__BackingField")) continue;
+        const bool accessory = artifact_is_accessory(model, artifact);
+        if ((pieces == kPiecesArtifacts && accessory) || (pieces == kPiecesAccessories && !accessory)) continue;
+        const int level = model.get<int>(artifact, "_level"), rank = model.get<int>(artifact, "_rankId");
+        const int rarity = model.get<int>(artifact, "_rarityId"), id = model.get<int>(artifact, "_id");
+        if (pieces == kPiecesJunk) {
+            if (level != 0 || rank > kJunkMaxRank || rarity > kJunkMaxRarity) continue;
+            candidates.push_back({{rank, rarity, 0, id}, artifact});
+        } else if (level < top) {
+            // Attempts (the user's rule, 2026-12-09): the lowest rank, then the lowest level (the
+            // cheapest attempt). A quest's level: the lowest rank, then the fewest levels to go.
+            candidates.push_back({{rank, toward > 0 ? top - level : level, rarity, id}, artifact});
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const auto& left, const auto& right) { return left.first < right.first; });
+    for (const auto& [key, artifact] : candidates)
+        if (pieces != kPiecesJunk || artifact_junk(model, pool, user, artifact)) return artifact;
+    return nullptr;
+}
+
+// The Power Up screen: its piece (State.ArtifactId, 0 unread), its price (UpgradeArtifactContext
+// ._price) and whether an attempt is running.
+int artifact_upgrade_id(const ManagedRuntime& model, void* overlay) {
+    if (!model.has_field(overlay, "<CurrentState>k__BackingField")) return 0;
+    void* state = model.get<void*>(overlay, "<CurrentState>k__BackingField");
+    return state ? model.get<int>(state, "ArtifactId") : 0;
+}
+
+void* artifact_upgrade_price(const ManagedRuntime& model, void* overlay) {
+    void* upgrade = model.get<void*>(overlay, "_upgradeContext");
+    void* price = upgrade ? model.get<void*>(upgrade, "_price") : nullptr;
+    return price ? model.get<void*>(price, "<Value>k__BackingField") : nullptr;
+}
+
+bool artifact_upgrade_busy(const ManagedRuntime& model, void* overlay) {
+    void* running = model.call(overlay, "get_UpgradeInProgress");
+    return property_bool(model, overlay, "_isBusy") || (running && model.unbox<bool>(running));
+}
+
+// ---------------------------------------------------------------------------
+// The forge (ForgeDialogContext): its sets, star ranges, boosters and Craft button.
+// ---------------------------------------------------------------------------
+bool forge_material(int type) {  // ResourceTypeId Forge_* (601..699, 6900..6999)
+    return (type >= 601 && type <= 699) || (type >= 6900 && type <= 6999);
+}
+
+// A context list's entries (ContextList / UserContextList: their List in _list).
+std::vector<void*> list_entries(const ManagedRuntime& model, void* owner, const char* field, std::size_t limit = 400) {
+    void* list = owner ? model.get<void*>(owner, field) : nullptr;
+    return managed_items(model, list ? model.get<void*>(list, "_list") : nullptr, limit);
+}
+
+void* forge_tab(const ManagedRuntime& model, void* dialog) {
+    return dialog ? model.get<void*>(dialog, "_forgeTab") : nullptr;
+}
+
+bool forge_busy(const ManagedRuntime& model, void* tab) {
+    return tab && (model.get<bool>(tab, "<CraftInProgress>k__BackingField")
+                   || model.get<bool>(tab, "<MultipleCraftInProgress>k__BackingField"));
+}
+
+int forge_selected_recipe(const ManagedRuntime& model, void* tab) {
+    void* id = tab ? model.call(tab, "get_SelectedRecipeId") : nullptr;
+    return id ? model.unbox<int>(id) : 0;
+}
+
+std::vector<void*> forge_sets(const ManagedRuntime& model, void* tab) {
+    void* recipes = tab ? model.get<void*>(tab, "_recipes") : nullptr;
+    return list_entries(model, recipes, "_sets");
+}
+
+std::vector<void*> forge_ranks(const ManagedRuntime& model, void* tab) {
+    void* recipes = tab ? model.get<void*>(tab, "_recipes") : nullptr;
+    void* ranks = recipes ? model.get<void*>(recipes, "_ranks") : nullptr;
+    return list_entries(model, ranks, "_ranks");
+}
+
+// The boosters as the boosters tab lists them, with their charm type.
+std::vector<std::pair<void*, int>> forge_boosters(const ManagedRuntime& model, void* tab) {
+    std::vector<std::pair<void*, int>> result;
+    void* boosters = tab ? model.get<void*>(tab, "_boosters") : nullptr;
+    for (void* category : list_entries(model, boosters, "_categories", 16)) {
+        if (!category) continue;
+        const int type = model.get<int>(category, "<TypeId>k__BackingField");
+        for (void* item : list_entries(model, category, "_items", 64))
+            if (item) result.push_back({item, type});
+    }
+    return result;
+}
+
+// The craft scene's booster slots (BoostersSlotContext).
+std::vector<void*> forge_booster_slots(const ManagedRuntime& model, void* tab) {
+    void* scene = tab ? model.get<void*>(tab, "_sceneContext") : nullptr;
+    void* view = scene ? model.get<void*>(scene, "_sceneViewContext") : nullptr;
+    return list_entries(model, view, "_boosters", 16);
+}
+
+// The boosters put in for the next craft (one of each chosen kind goes into a craft): the kinds
+// selected in the boosters list, or the slots holding one. A slot's _selectedCount is how many of
+// its chosen kind the account holds (550 with one booster put in, 2026-12-11 live), not a count put in.
+int forge_boosters_chosen(const ManagedRuntime& model, void* tab) {
+    int listed = 0, slotted = 0;
+    for (const auto& [item, type] : forge_boosters(model, tab))
+        if (property_bool(model, item, "_isSelected")) ++listed;
+    for (void* slot : forge_booster_slots(model, tab))
+        if (slot && property_int(model, slot, "_selectedCount") > 0) ++slotted;
+    return std::max(listed, slotted);
+}
+
+struct ForgeRecipe { int id = 0, set = 0, variation = 0; void* price = nullptr; };
+
+// The forge's recipes (static data, StaticForgeData.ForgeArtifactRecipes).
+std::vector<ForgeRecipe> forge_recipes(const ManagedRuntime& model) {
+    std::vector<ForgeRecipe> result;
+    void* app = refresh_app_model_instance();
+    void* static_data = app ? model.call(app, "get_StaticData") : nullptr;
+    void* forge = static_data ? model.get<void*>(static_data, "ForgeData") : nullptr;
+    for (void* recipe : managed_items(model, forge ? model.get<void*>(forge, "ForgeArtifactRecipes") : nullptr, 4000))
+        if (recipe)
+            result.push_back({model.get<int>(recipe, "Id"), model.get<int>(recipe, "ArtifactSetKindId"),
+                              model.get<int>(recipe, "OutputRankVariationId"), model.get<void*>(recipe, "Price")});
+    return result;
+}
+
+// A recipe's price: only forge materials and silver (never gems or anything else), and all held.
+struct ForgePrice { bool allowed = true, held = true; };
+ForgePrice forge_price(const ManagedRuntime& model, void* user, void* price) {
+    ForgePrice result;
+    int count = 0;
+    for (const auto& [type, value] : dictionary_slots(model, price ? model.get<void*>(price, "RawValues") : nullptr, 16)) {
+        const double need = *reinterpret_cast<double*>(value);
+        if (need <= 0) continue;
+        ++count;
+        if (type != kResourceSilver && !forge_material(type)) result.allowed = false;
+        if (account_resource(model, user, type) < static_cast<long long>(need + 0.5)) result.held = false;
+    }
+    if (!count) result.allowed = result.held = false;
+    return result;
+}
+
+bool artifact_room(const ManagedRuntime& model, void* user) {
+    void* equipment = user ? model.call(user, "get_Equipment") : nullptr;
+    int one = 1;
+    void* enough = equipment ? model.call(equipment, "EnoughArtifactSlots", {&one}) : nullptr;
+    return enough && model.unbox<bool>(enough);
+}
+
+void* pve_result_screen(const ManagedRuntime& model, raid::capture::ScopedManagedRoots& roots, int* kind = nullptr) {
+    for (int candidate : {kUiCampaignResult, kUiDungeonResult, kUiAscendResult, kUiFwResult}) {
+        if (void* context = ui_screen(model, roots, candidate)) {
+            if (kind) *kind = candidate;
+            return context;
+        }
+    }
+    return nullptr;
+}
+
+void* stage_list_screen(const ManagedRuntime& model, raid::capture::ScopedManagedRoots& roots) {
+    if (void* context = ui_screen(model, roots, kUiCampaignStages)) return context;
+    if (void* context = ui_screen(model, roots, kUiFwStages)) return context;
+    return ui_screen(model, roots, kUiDungeonStages);
+}
+
+std::vector<void*> stage_items(const ManagedRuntime& model, void* list) {
+    void* entries = list ? model.get<void*>(list, "Stages") : nullptr;
+    return managed_items(model, entries ? model.get<void*>(entries, "_list") : nullptr, 64);
+}
+
+int stage_item_id(const ManagedRuntime& model, void* item) {
+    void* stage = item ? model.get<void*>(item, "_stage") : nullptr;
+    return stage ? model.get<int>(stage, "Id") : 0;
+}
+
+bool pve_result_blocked(const ManagedRuntime& model, void* result) {
+    void* blocked = result ? model.call(result, "IsButtonsBlocked") : nullptr;
+    return !blocked || model.unbox<bool>(blocked);
+}
+
+// Screens shown before the agent came (a fresh injection or a hot reload) never
+// passed through an OnEnabled the agent saw: the views on screen name them. Every
+// active view (Client.MVVM.Base.View.BaseView, a MonoBehaviour) holds its context;
+// a tracked screen not noted yet is noted now. Returns how many were found.
+int discover_ui_screens(const ManagedRuntime& model, raid::capture::ScopedManagedRoots& roots) {
+    void* base_view = model.klass_anywhere("Client.MVVM.Base.View", "BaseView");
+    void* unity_object = model.klass_anywhere("UnityEngine", "Object");
+    if (!base_view || !unity_object) return 0;
+    void* find = model.method_exact(unity_object, "FindObjectsOfType", {"System.Type"});
+    void* views = model.invoke(find, nullptr, {model.type_object(base_view)});
+    if (!views || !roots.keep(views)) return 0;
+    int found = 0;
+    for (void* view : managed_items(model, views, 8192)) {
+        void* context = view ? model.get<void*>(view, "<Context>k__BackingField") : nullptr;
+        if (!context) continue;
+        const int kind = ui_kind_of(context);
+        if (kind < 0 || ui_screen(model, roots, kind) || !context_enabled(model, context)) continue;
+        note_ui_screen(context);
+        ++found;
+    }
+    return found;
+}
+
+std::string tower_ui_json(const ManagedRuntime& model, raid::capture::ScopedManagedRoots& roots);
+
+void capture_ui_state(const BonusRequest& request) {
+    if (!g_shared_state) return;
+    raid::capture::ScopedManagedRoots roots(capture_root_api());
+    std::ostringstream output;
+    output << "{\"schema\":1,\"type\":\"ui_state\",\"nonce\":" << request.nonce
+           << ",\"observedAtTick\":" << GetTickCount64();
+    auto finish = [&](const char* status, const std::string& reason) {
+        output << ",\"status\":\"" << status << '"';
+        if (!reason.empty()) output << ",\"reason\":\"" << json_escape(reason) << '"';
+        output << '}';
+        publish_shared_json(g_shared_state->team_data, output.str());
+    };
+    if (!roots.ready()) return finish("unavailable", "roots_unavailable");
+    ManagedRuntime model(GetModuleHandleW(L"GameAssembly.dll"), g_api.domain_get());
+    const char* step = "battle_state";
+    try {
+        output << battle_activity_json(read_battle_activity(model));
+        if (request.count == 1 && request.hero_ids[0] == 3) return finish("captured", "");
+        step = "discover";
+        bool known = false;
+        for (int kind = 0; kind < kUiScreens && !known; ++kind) known = ui_screen(model, roots, kind) != nullptr;
+        if (!known) output << ",\"discovered\":" << discover_ui_screens(model, roots);
+        step = "screens";
+        output << ",\"screens\":{";
+        int shown = 0;
+        for (int kind = 0; kind < kUiScreens; ++kind) {
+            if (!ui_screen(model, roots, kind)) continue;
+            output << (shown++ ? "," : "") << '"' << kUiScreenNames[kind] << "\":" << ui_screen_age(kind);
+        }
+        output << '}';
+        step = "pve_result";
+        if (void* result = pve_result_screen(model, roots))
+            output << ",\"pveResultBlocked\":" << (pve_result_blocked(model, result) ? "true" : "false");
+        if (request.count == 1 && request.hero_ids[0] == 2) {
+            step = "score_selection";
+            output << ",\"userId\":" << capture_account_user_id(refresh_app_model_instance());
+            if (void* selection = ui_screen(model, roots, kUiPveSelection)) {
+                void* id = model.call(selection, "get_StageId");
+                const int stage = id ? model.unbox<int>(id) : 0;
+                const auto ids = selection_ids(model, selection);
+                output << ",\"selection\":{\"stage\":" << stage << ",\"stamp\":" << squad_stamp(ids)
+                       << ",\"heroes\":[";
+                for (std::size_t i = 0; i < ids.size(); ++i) output << (i ? "," : "") << ids[i];
+                output << "]}";
+            }
+            AccountRead account;
+            output << ",\"energy\":" << account_resource(model, account.user, kResourceEnergy)
+                   << ",\"gems\":" << account_resource(model, account.user, kResourceGem);
+            return finish("captured", "");
+        }
+        step = "stages";
+        if (void* list = stage_list_screen(model, roots)) {
+            output << ",\"stages\":[";
+            int count = 0;
+            for (void* item : stage_items(model, list))
+                if (const int id = stage_item_id(model, item)) output << (count++ ? "," : "") << id;
+            output << ']';
+        }
+        step = "portal";
+        if (void* portal = ui_screen(model, roots, kUiPortal)) {
+            void* tab = model.get<void*>(portal, "_summonTab");
+            output << ",\"portal\":{\"blocked\":" << (property_bool(model, portal, "_uiBlocked") ? "true" : "false")
+                   << ",\"heroes\":" << property_int(model, portal, "_heroesCount")
+                   << ",\"slots\":" << property_int(model, portal, "_totalHeroesSlotsCount")
+                   << ",\"selected\":" << (tab ? property_int(model, tab, "_selectedShardTypeId") : -1) << ",\"shards\":{";
+            void* entries = tab ? model.get<void*>(tab, "_shards") : nullptr;
+            int count = 0;
+            for (void* shard : managed_items(model, entries ? model.get<void*>(entries, "_list") : nullptr, 16)) {
+                if (!shard) continue;
+                output << (count++ ? "," : "") << '"' << property_int(model, shard, "_shardTypeId") << "\":"
+                       << property_int(model, shard, "_count");
+            }
+            output << '}';
+            // Where summoned champions go: its switch (SummonToBathhouseContext; 1 the roster,
+            // 2 the Vault, 0 locked) and the Vault's room.
+            void* vault = model.get<void*>(portal, "_summonToBathhouse");
+            output << ",\"location\":" << (vault ? property_int(model, vault, "_buttonState") : 0)
+                   << ",\"vaultEnabled\":" << (vault && property_bool(model, vault, "_enabled") ? "true" : "false")
+                   << ",\"vault\":" << (vault ? property_int(model, vault, "_bathhouseHeroesCount") : -1)
+                   << ",\"vaultSlots\":" << (vault ? property_int(model, vault, "_totalBathhouseHeroesSlotsCount") : -1)
+                   << '}';
+        }
+        step = "hero_info";
+        if (void* info = ui_screen(model, roots, kUiHeroInfo)) {
+            void* item = model.get<void*>(info, "_magicShopItem");  // set only for a market champion
+            const ShopPrice price = shop_item_price(model, item);
+            output << ",\"heroInfo\":{\"item\":" << (item ? model.get<int>(item, "Id") : 0)
+                   << ",\"buy\":" << (property_bool(model, info, "_isBuyButtonAvailable") ? "true" : "false")
+                   << ",\"busy\":" << (model.get<bool>(info, "_purchaseInProgress") ? "true" : "false")
+                   << ",\"silver\":" << static_cast<long long>(price.silver)
+                   << ",\"gems\":" << static_cast<long long>(price.gems)
+                   << ",\"other\":" << static_cast<long long>(price.other) << '}';
+        }
+        step = "tavern";
+        if (void* tavern = ui_screen(model, roots, kUiTavern)) {
+            void* ascend = model.get<void*>(tavern, "_ascendTab");
+            const long long tab = property_int(model, tavern, "_activeTabType");
+            output << ",\"tavern\":{\"tab\":" << tab << ",\"fuse\":"
+                   << (ascend && property_bool(model, ascend, "_fuseFeatureIsAvailable") ? "true" : "false");
+            void* level_up = tab == kTavernLevelUpTab ? tavern_level_up(model, tavern) : nullptr;
+            if (level_up) {
+                // The Level Up tab: the champion chosen, the materials chosen, the price, the brews
+                // held and, with no champion chosen, the champions to choose from.
+                void* result = model.get<void*>(level_up, "_successfulLevelUp");
+                const TavernMaterials chosen = tavern_materials(model, tavern);
+                output << ",\"used\":" << property_int(model, level_up, "_usedMaterialsCount")
+                       << ",\"price\":" << property_int(model, level_up, "_levelUpPrice")
+                       << ",\"busy\":" << (model.get<bool>(level_up, "<LevelUpInProgress>k__BackingField") ? "true" : "false")
+                       << ",\"done\":" << (result && context_enabled(model, result) ? "true" : "false")
+                       << ",\"heroMaterials\":" << chosen.heroes << ",\"otherMaterials\":" << chosen.other_items;
+                void* main = tavern_main_hero(model, tavern);
+                if (main)
+                    output << ",\"main\":{\"id\":" << model.get<int>(main, "Id") << ",\"grade\":" << model.get<int>(main, "Grade")
+                           << ",\"level\":" << model.get<int>(main, "Level") << ",\"element\":" << hero_element(model, main) << '}';
+                std::ostringstream heroes;
+                int brews = 0, listed = 0;
+                output << ",\"brews\":[";
+                for (void* item : tavern_items(model, tavern)) {
+                    if (!item) continue;
+                    if (tavern_item_type(model, item) == kTavernItemBrew) {
+                        const auto [held, selected] = tavern_stack(model, item);
+                        output << (brews++ ? "," : "") << '[' << tavern_item_brew(item) << ',' << held << ',' << selected
+                               << ',' << (property_bool(model, item, "_isLocked") ? 0 : 1) << ']';
+                    } else if (!main && tavern_item_type(model, item) == kTavernItemHero) {
+                        void* hero = model.get<void*>(item, "<Hero>k__BackingField");
+                        if (hero) heroes << (listed++ ? "," : "") << tavern_hero_row(model, hero);
+                    }
+                }
+                output << ']';
+                if (!main) output << ",\"heroes\":[" << heroes.str() << ']';
+                AccountRead account;
+                output << ",\"silver\":" << account_resource(model, account.user, kResourceSilver);
+            }
+            if (tab == kTavernAscendTab && ascend) {
+                // The Ascend tab: the champion chosen (its ascension), the step slider (value, min, max),
+                // the potions it asks with whether they are held, the result shown and, with no
+                // champion chosen, the champions it lists.
+                void* result = model.get<void*>(ascend, "_successfulAscend");
+                void* slider = model.get<void*>(ascend, "_slider");
+                output << ",\"can\":" << (property_bool(model, ascend, "_canBeAscended") ? "true" : "false")
+                       << ",\"done\":" << (result && context_enabled(model, result) ? "true" : "false");
+                if (slider)
+                    output << ",\"slider\":[" << property_int(model, slider, "Value") << ',' << property_int(model, slider, "MinValue")
+                           << ',' << property_int(model, slider, "MaxValue") << ']';
+                output << ",\"required\":" << ascend_required_json(model, ascend);
+                void* main = tavern_main_hero(model, tavern);
+                if (main) {
+                    void* type = model.call(main, "get_Type");
+                    void* top = type ? model.call(type, "get_IsMaxAscended") : nullptr;
+                    output << ",\"main\":{\"id\":" << model.get<int>(main, "Id") << ",\"grade\":" << model.get<int>(main, "Grade")
+                           << ",\"level\":" << model.get<int>(main, "Level") << ",\"ascension\":" << hero_ascension(model, main)
+                           << ",\"rarity\":" << (type ? model.get<int>(type, "Rarity") : 0)
+                           << ",\"maxAscended\":" << (top && model.unbox<bool>(top) ? "true" : "false") << '}';
+                } else {
+                    output << ",\"heroes\":[";
+                    int listed = 0;
+                    for (void* item : tavern_items(model, tavern)) {
+                        void* hero = item && tavern_item_type(model, item) == kTavernItemHero
+                            ? model.get<void*>(item, "<Hero>k__BackingField") : nullptr;
+                        if (hero) output << (listed++ ? "," : "") << tavern_hero_row(model, hero);
+                    }
+                    output << ']';
+                }
+            }
+            output << '}';
+        }
+        step = "artifact_upgrade";
+        if (void* overlay = ui_screen(model, roots, kUiArtifactUpgrade)) {
+            // An artifact's Power Up screen: its piece, whether a champion wears it, the price and
+            // the silver held.
+            const int id = artifact_upgrade_id(model, overlay);
+            void* upgrade = model.get<void*>(overlay, "_upgradeContext");
+            output << ",\"artifactUpgrade\":{\"id\":" << id << ",\"tab\":" << property_int(model, overlay, "_activeTab")
+                   << ",\"busy\":" << (artifact_upgrade_busy(model, overlay) ? "true" : "false")
+                   << ",\"max\":" << (upgrade && property_bool(model, upgrade, "_maxLevelIsReached") ? "true" : "false")
+                   << ",\"price\":" << resources_json(model, artifact_upgrade_price(model, overlay));
+            AccountRead account;
+            const ArtifactPool pool = artifact_pool(model, account.user);
+            if (void* artifact = artifact_by_id(model, pool, id))
+                output << ",\"rank\":" << model.get<int>(artifact, "_rankId") << ",\"level\":" << model.get<int>(artifact, "_level")
+                       << ",\"rarity\":" << model.get<int>(artifact, "_rarityId") << ",\"kind\":" << model.get<int>(artifact, "_kindId")
+                       << ",\"failed\":" << model.get<int>(artifact, "_failedUpgrades")
+                       << ",\"free\":" << (artifact_free(model, pool, artifact) ? "true" : "false");
+            output << ",\"silver\":" << account_resource(model, account.user, kResourceSilver) << '}';
+        }
+        step = "forge";
+        if (void* dialog = ui_screen(model, roots, kUiForge)) {
+            // The forge: its tab (0 sets, 1 boosters), a craft running, the recipe chosen; the sets
+            // listed [set, chosen, count], the star ranges of the set [variation, chosen, count], the
+            // boosters listed [id, charm type, held, chosen, blocked], the booster slots [charm type,
+            // count], the Craft button; the listed sets' recipes [id, set, variation, materials and
+            // silver only, all held], the chosen recipe's price and room in the artifact storage.
+            void* tab = forge_tab(model, dialog);
+            const int chosen = forge_selected_recipe(model, tab);
+            output << ",\"forge\":{\"tab\":" << (tab ? property_int(model, tab, "_currentTab") : -1)
+                   << ",\"busy\":" << (forge_busy(model, tab) ? "true" : "false") << ",\"recipe\":" << chosen;
+            std::vector<int> listed_sets;
+            output << ",\"sets\":[";
+            int count = 0;
+            for (void* item : forge_sets(model, tab)) {
+                if (!item) continue;
+                const int set = model.get<int>(item, "_setKindId");
+                listed_sets.push_back(set);
+                output << (count++ ? "," : "") << '[' << set << ',' << (property_bool(model, item, "_isSelected") ? 1 : 0)
+                       << ',' << property_int(model, item, "_count") << ']';
+            }
+            output << "],\"ranks\":[";
+            count = 0;
+            for (void* item : forge_ranks(model, tab)) {
+                if (!item) continue;
+                output << (count++ ? "," : "") << '[' << model.get<int>(item, "_rankVariationId") << ','
+                       << (property_bool(model, item, "_isSelected") ? 1 : 0) << ',' << property_int(model, item, "_count") << ']';
+            }
+            output << "],\"boosters\":[";
+            count = 0;
+            for (const auto& [item, type] : forge_boosters(model, tab))
+                output << (count++ ? "," : "") << '[' << model.get<int>(item, "_id") << ',' << type << ','
+                       << model.get<int>(item, "_count") << ',' << (property_bool(model, item, "_isSelected") ? 1 : 0) << ','
+                       << (property_bool(model, item, "_isBlocked") ? 1 : 0) << ']';
+            output << "],\"slots\":[";
+            count = 0;
+            for (void* slot : forge_booster_slots(model, tab)) {
+                if (!slot) continue;
+                output << (count++ ? "," : "") << '[' << model.get<int>(slot, "ForgeCharmTypeId") << ','
+                       << property_int(model, slot, "_selectedCount") << ']';
+            }
+            void* boosters_tab = tab ? model.get<void*>(tab, "_boosters") : nullptr;
+            output << "],\"chosenBoosters\":" << forge_boosters_chosen(model, tab)
+                   << ",\"category\":" << (boosters_tab ? model.get<int>(boosters_tab, "_selectedForgeCharmTypeId") : 0);
+            if (void* button = ui_screen(model, roots, kUiForgeCraft))
+                output << ",\"craft\":{\"enough\":" << (property_bool(model, button, "_isEnough") ? "true" : "false") << '}';
+            AccountRead account;
+            output << ",\"recipes\":[";
+            count = 0;
+            std::string chosen_price = "{}";
+            for (const ForgeRecipe& recipe : forge_recipes(model)) {
+                if (recipe.id == chosen) chosen_price = resources_json(model, recipe.price);
+                if (std::find(listed_sets.begin(), listed_sets.end(), recipe.set) == listed_sets.end()) continue;
+                const ForgePrice price = forge_price(model, account.user, recipe.price);
+                output << (count++ ? "," : "") << '[' << recipe.id << ',' << recipe.set << ',' << recipe.variation << ','
+                       << (price.allowed ? 1 : 0) << ',' << (price.held ? 1 : 0) << ']';
+            }
+            output << "],\"price\":" << chosen_price
+                   << ",\"room\":" << (artifact_room(model, account.user) ? "true" : "false") << '}';
+        }
+        step = "mixer";
+        if (void* mixer = ui_screen(model, roots, kUiMixer)) {
+            void* recipe = model.get<void*>(mixer, "_selectedRecipe");
+            output << ",\"mixer\":{\"source\":" << mixer_source(model, mixer) << ",\"selected\":"
+                   << resources_first(model, recipe ? model.get<void*>(recipe, "ResourcesOutput") : nullptr)
+                   << ",\"count\":" << property_int(model, mixer, "_selectedCount")
+                   << ",\"mixes\":" << property_int(model, mixer, "_sliderCount")
+                   << ",\"enough\":" << (property_bool(model, mixer, "_isEnoughOrbs") ? "true" : "false")
+                   << ",\"price\":" << resources_json(model, recipe ? model.get<void*>(recipe, "<Price>k__BackingField") : nullptr)
+                   << ",\"material\":"
+                   << resources_json(model, recipe ? model.get<void*>(recipe, "<Material>k__BackingField") : nullptr)
+                   << ",\"recipes\":[";
+            void* entries = model.get<void*>(mixer, "_recipes");
+            int count = 0;
+            for (void* item : managed_items(model, entries ? model.get<void*>(entries, "_list") : nullptr, 64)) {
+                bool has = false;
+                std::int32_t id = 0;
+                if (!item || !read_nullable_int_field(item, "_resourceTypeId", has, id) || !has) continue;
+                output << (count++ ? "," : "") << '[' << id << ',' << (model.get<bool>(item, "_canBeSelected") ? 1 : 0) << ']';
+            }
+            output << "]}";
+        }
+        step = "market";
+        if (void* market = ui_screen(model, roots, kUiMarket)) {
+            output << ",\"market\":[";
+            void* entries = model.get<void*>(market, "_items");
+            int count = 0;
+            for (void* slot : managed_items(model, entries ? model.get<void*>(entries, "_list") : nullptr, 32)) {
+                void* item = slot ? model.get<void*>(slot, "_magicShopItem") : nullptr;
+                if (!item) continue;
+                double silver = 0, gems = 0, other = 0;
+                if (void* price = model.get<void*>(item, "Price")) {
+                    for (const auto& [type, value] : dictionary_slots(model, model.get<void*>(price, "RawValues"), 16)) {
+                        const double amount = *reinterpret_cast<double*>(value);
+                        (type == kResourceSilver ? silver : type == kResourceGem ? gems : other) += amount;
+                    }
+                }
+                output << (count++ ? "," : "") << "{\"id\":" << model.get<int>(item, "Id") << ",\"type\":"
+                       << model.get<int>(item, "TypeId") << ",\"silver\":" << static_cast<long long>(silver)
+                       << ",\"gems\":" << static_cast<long long>(gems) << ",\"other\":" << static_cast<long long>(other)
+                       << ",\"state\":" << property_int(model, slot, "_state") << '}';
+            }
+            output << ']';
+        }
+        step = "message_box";
+        if (void* box = ui_screen(model, roots, kUiMessageBox))
+        {
+            // Which question it is: the market's purchase, an artifact sale (and the artifact it sells);
+            // its buttons' callbacks, the shared box's captured callback after a colon.
+            const SaleQuestion sale = sale_question(model, box);
+            output << ",\"messageBox\":{\"marketBuy\":" << (message_box_button(model, box, "OnBuyItem") ? "true" : "false")
+                   << ",\"sell\":" << (sale.button || message_box_button(model, box, "OnSellClick") ? "true" : "false")
+                   << ",\"sellArtifact\":" << sale.artifact << ",\"buttons\":[";
+            void* entries = model.get<void*>(box, "_buttons");
+            int count = 0;
+            for (void* button : managed_items(model, entries ? model.get<void*>(entries, "_list") : nullptr, 8)) {
+                void* click = button && model.has_field(button, "_onClick") ? model.get<void*>(button, "_onClick") : nullptr;
+                const MethodInfo* method = click && model.has_field(click, "method") ? model.get<const MethodInfo*>(click, "method") : nullptr;
+                const char* name = method ? g_api.method_get_name(method) : nullptr;
+                const char* inner = delegate_method_name(model, button_callback(model, button));
+                output << (count++ ? "," : "") << '"' << json_escape(name ? name : "")
+                       << (inner ? std::string(":") + json_escape(inner) : std::string()) << '"';
+            }
+            output << "]}";
+        }
+        step = "prize_info";
+        if (void* prize = ui_screen(model, roots, kUiPrizeInfo))
+        {
+            // The item window (a market item that is not a champion opens it): what it offers
+            // (PrizeAction 1 Buy), its price, and its buttons' callbacks.
+            void* current = model.has_field(prize, "<CurrentState>k__BackingField")
+                                ? model.get<void*>(prize, "<CurrentState>k__BackingField") : nullptr;
+            output << ",\"prizeInfo\":{\"action\":" << (current ? model.get<int>(current, "PrizeAction") : -1)
+                   << ",\"price\":" << resources_json(model, current ? model.get<void*>(current, "BuyPrice") : nullptr)
+                   << ",\"buttons\":[";
+            void* entries = model.get<void*>(prize, "_buttons");
+            int count = 0;
+            for (void* button : managed_items(model, entries ? model.get<void*>(entries, "_list") : nullptr, 8)) {
+                void* click = button && model.has_field(button, "_onClick") ? model.get<void*>(button, "_onClick") : nullptr;
+                const MethodInfo* method = click && model.has_field(click, "method") ? model.get<const MethodInfo*>(click, "method") : nullptr;
+                const char* name = method ? g_api.method_get_name(method) : nullptr;
+                output << (count++ ? "," : "") << '"' << json_escape(name ? name : "") << '"';
+            }
+            output << "]}";
+        }
+        step = "difficulty";
+        if (void* hud = ui_screen(model, roots, kUiCampaignHud))
+            output << ",\"campaignDifficulty\":" << property_int(model, hud, "_selectedDifficulty");
+        if (void* list = ui_screen(model, roots, kUiDungeonStages))
+            output << ",\"dungeonDifficulty\":" << property_int(model, list, "_selectedDifficulty");
+        if (void* hud = ui_screen(model, roots, kUiFwHud)) {
+            void* dropdown = model.get<void*>(hud, "_dropdown");
+            if (dropdown) output << ",\"fwDifficulty\":" << property_int(model, dropdown, "_selectedDifficulty");
+        }
+        step = "tower";
+        output << tower_ui_json(model, roots);
+    } catch (const std::exception& error) {
+        return finish("unavailable", std::string(step) + ": " + error.what());
+    }
+    finish("captured", "");
+}
+
+// The Doom Tower and the multi-battle screens as a player sees them; a part the
+// game does not have names its error instead of failing the whole state.
+std::string tower_ui_json(const ManagedRuntime& model, raid::capture::ScopedManagedRoots& roots) {
+    std::ostringstream out;
+    auto stage_id = [&](void* item) {
+        void* stage = item && model.has_field(item, "_stage") ? model.get<void*>(item, "_stage") : nullptr;
+        return stage ? model.get<int>(stage, "Id") : 0;
+    };
+    auto items = [&](void* owner, const char* field) {
+        void* entries = owner && model.has_field(owner, field) ? model.get<void*>(owner, field) : nullptr;
+        return managed_items(model, entries && model.has_field(entries, "_list") ? model.get<void*>(entries, "_list")
+                                                                                  : nullptr, 256);
+    };
+    // A background run's marker as the game shows it (BackgroundBattleCounterContext): shown, running,
+    // battle n of total; shown and not running = finished, its results not looked at yet.
+    auto counter = [&](void* owner) {
+        void* marker = owner && model.has_field(owner, "_backgroundBattleCounter")
+            ? model.get<void*>(owner, "_backgroundBattleCounter") : nullptr;
+        std::ostringstream text;
+        if (!marker) return std::string("null");
+        text << '[' << (property_bool(model, marker, "_visible") ? 1 : 0) << ','
+             << (property_bool(model, marker, "_inProgress") ? 1 : 0) << ','
+             << property_int(model, marker, "_currentBattle") << ',' << property_int(model, marker, "_totalBattles") << ']';
+        return text.str();
+    };
+    try {
+        if (void* menu = ui_screen(model, roots, kUiBattleMenu)) {
+            out << ",\"backgroundCounters\":{";
+            int count = 0;
+            for (const auto& [name, field] : {std::pair{"campaign", "_adventure"}, std::pair{"dungeon", "_dungeon"},
+                                              std::pair{"factionWars", "_fractionWars"}, std::pair{"tower", "_tower"}}) {
+                void* tile = model.has_field(menu, field) ? model.get<void*>(menu, field) : nullptr;
+                out << (count++ ? "," : "") << '"' << name << "\":" << counter(tile);
+            }
+            out << '}';
+        }
+    } catch (const std::exception& error) {
+        out << ",\"backgroundCountersError\":\"" << json_escape(error.what()) << '"';
+    }
+    try {
+        if (ui_screen(model, roots, kUiTowerMap) || ui_screen(model, roots, kUiTowerSelection) ||
+            ui_screen(model, roots, kUiAutoBattle) || ui_screen(model, roots, kUiBattleMenu) ||
+            ui_screen(model, roots, kUiVillage)) {
+            AccountRead account;  // the keys the tower's HUD shows (ResourceTypeId 700 gold, 701 silver)
+            out << ",\"towerKeys\":{\"gold\":" << account_resource(model, account.user, 700)
+                << ",\"silver\":" << account_resource(model, account.user, 701) << '}';
+        }
+    } catch (const std::exception& error) {
+        out << ",\"towerKeysError\":\"" << json_escape(error.what()) << '"';
+    }
+    try {
+        if (void* map = ui_screen(model, roots, kUiTowerMap)) {
+            // Floors: [stage id, status, on quarantine, background battle state (0 none, 1 running,
+            // 2 pending, 3 completed, 4 failed)]; the map's difficulty (DifficultyId) and opened floor.
+            out << ",\"towerMap\":{\"difficulty\":" << model.get<int>(map, "_difficulty")
+                << ",\"hard\":" << (property_bool(model, map, "_isHardDifficulty") ? "true" : "false")
+                << ",\"opened\":" << property_int(model, map, "_openedStageId");
+            // Floors with a background run or climb on them, any kind: [stage id, auto climb, state,
+            // climb counter, marker] (DoomTowerBackgroundBattleStatusContext, BackgroundBattleCounterContext).
+            std::ostringstream runs;
+            int run_count = 0;
+            for (const char* list : {"_bossStages", "_secretStages", "_stages"}) {
+                out << ",\"" << (list[1] == 'b' ? "bosses" : list[1] == 's' && list[2] == 'e' ? "secret" : "floors")
+                    << "\":[";
+                int count = 0;
+                for (void* item : items(map, list)) {
+                    if (!item) continue;
+                    void* status = model.has_field(item, "_backgroundBattleStatus")
+                        ? model.get<void*>(item, "_backgroundBattleStatus") : nullptr;
+                    const std::string mark = counter(item);
+                    const long long state = status ? property_int(model, status, "_state") : 0;
+                    if (state > 0 || mark.rfind("[1,", 0) == 0)
+                        runs << (run_count++ ? "," : "") << '[' << stage_id(item) << ','
+                             << (status && property_bool(model, status, "_isAutoClimb") ? 1 : 0) << ',' << state << ','
+                             << (status ? property_int(model, status, "_counter") : 0) << ',' << mark << ']';
+                    out << (count++ ? "," : "") << '[' << stage_id(item) << ',' << property_int(model, item, "_status")
+                        << ',' << (property_bool(model, item, "_onQuarantine") ? 1 : 0) << ','
+                        << (status ? property_int(model, status, "_state") : -1);
+                    // A boss floor's portrait (its icon names the boss type) and level, as the map shows.
+                    void* boss = model.has_field(item, "_bossAvatar") ? model.get<void*>(item, "_bossAvatar") : nullptr;
+                    if (boss && list[1] == 'b') {
+                        void* icon = model.get<void*>(boss, "_iconUrl");
+                        void* url = icon ? model.call(icon, "get_Value") : nullptr;
+                        out << ",\"" << json_escape(url ? model.string_value(url) : "") << "\","
+                            << property_int(model, boss, "_level") << ',' << counter(item);
+                    }
+                    out << ']';
+                }
+                out << ']';
+            }
+            out << ",\"runs\":[" << runs.str() << "]}";
+        }
+    } catch (const std::exception& error) {
+        out << ",\"towerMapError\":\"" << json_escape(error.what()) << '"';
+    }
+    try {
+        if (void* selection = ui_screen(model, roots, kUiTowerSelection)) {
+            void* multi = model.has_field(selection, "_multiRun") ? model.get<void*>(selection, "_multiRun") : nullptr;
+            void* button = model.has_field(selection, "_autoBattle") ? model.get<void*>(selection, "_autoBattle") : nullptr;
+            void* stage = model.get<void*>(selection, "_stage");
+            out << ",\"towerSelection\":{\"stage\":" << (stage ? model.get<int>(stage, "Id") : 0)
+                << ",\"passed\":" << (model.get<bool>(selection, "_stagePassed") ? "true" : "false")
+                << ",\"multiplier\":" << model.get<int>(selection, "_multiplier");
+            if (multi)
+                out << ",\"superRaid\":{\"active\":" << (property_bool(model, multi, "_active") ? "true" : "false")
+                    << ",\"enabled\":" << (property_bool(model, multi, "_enabled") ? "true" : "false")
+                    << ",\"locked\":" << (property_bool(model, multi, "_locked") ? "true" : "false")
+                    << ",\"multiplier\":" << property_int(model, multi, "_multiplier") << '}';
+            if (button)
+                out << ",\"autoBattle\":{\"enabled\":" << (property_bool(model, button, "_isEnabled") ? "true" : "false")
+                    << ",\"passed\":" << (property_bool(model, button, "_stagePassed") ? "true" : "false") << '}';
+            out << '}';
+        }
+    } catch (const std::exception& error) {
+        out << ",\"towerSelectionError\":\"" << json_escape(error.what()) << '"';
+    }
+    try {
+        if (void* window = ui_screen(model, roots, kUiAutoBattle)) {
+            // The multi-battle window: the battles set, its bounds, the gem options (never on in a
+            // run), background battles, the stage and Super Raid multiplier it starts.
+            void* stage = model.get<void*>(window, "_stage");
+            out << ",\"autoBattle\":{\"stage\":" << (stage ? model.get<int>(stage, "Id") : 0)
+                << ",\"count\":" << property_int(model, window, "_ticketsCount")
+                << ",\"min\":" << property_int(model, window, "_minTicketsCount")
+                << ",\"max\":" << property_int(model, window, "_maxTicketsCount")
+                << ",\"buyEnergy\":" << (property_bool(model, window, "_autoBuyEnergy") ? "true" : "false")
+                << ",\"buyKeys\":" << (property_bool(model, window, "_autoBuyFortressKeys") ? "true" : "false")
+                << ",\"onDefeat\":" << (property_bool(model, window, "_continueOnDefeat") ? "true" : "false")
+                << ",\"onMaxLevel\":" << (property_bool(model, window, "_continueOnMaxLevel") ? "true" : "false")
+                << ",\"background\":" << (property_bool(model, window, "_backgroundBattleEnabled") ? "true" : "false")
+                << ",\"backgroundUnlocked\":" << (property_bool(model, window, "_backgroundBattlesUnlocked") ? "true" : "false")
+                << ",\"multiplier\":" << model.get<int>(window, "_multiplier") << '}';
+        }
+    } catch (const std::exception& error) {
+        out << ",\"autoBattleError\":\"" << json_escape(error.what()) << '"';
+    }
+    try {
+        if (void* status = ui_screen(model, roots, kUiBackgroundStatus)) {
+            void* progress = model.has_field(status, "_progression") ? model.get<void*>(status, "_progression") : nullptr;
+            out << ",\"backgroundStatus\":{\"stopped\":" << (property_bool(model, status, "_stopped") ? "true" : "false")
+                << ",\"results\":" << (property_bool(model, status, "_resultsAvailable") ? "true" : "false");
+            if (progress)
+                out << ",\"current\":" << property_int(model, progress, "_currentBattle")
+                    << ",\"total\":" << property_int(model, progress, "_totalBackgroundBattles");
+            out << '}';
+        }
+        for (const int kind : {kUiAutoBattleRewards, kUiBackgroundRewards}) {
+            void* rewards = ui_screen(model, roots, kind);
+            if (!rewards) continue;
+            auto number = [&](const char* field) {
+                void* property = model.has_field(rewards, field) ? model.get<void*>(rewards, field) : nullptr;
+                void* value = property ? model.call(property, "get_Value") : nullptr;
+                return value ? static_cast<long long>(model.unbox<double>(value)) : -1LL;
+            };
+            out << ",\"" << kUiScreenNames[kind] << "\":{\"started\":" << property_int(model, rewards, "_startedBattleCount")
+                << ",\"scheduled\":" << property_int(model, rewards, "_scheduledBattlesCount")
+                << ",\"won\":" << (model.has_field(rewards, "_battlesWonCount") ? property_int(model, rewards, "_battlesWonCount") : -1)
+                << ",\"silverKeys\":" << number("_totalUsedSilverKeys") << ",\"goldKeys\":" << number("_totalUsedGoldKeys")
+                << ",\"cryptKeys\":" << number("_totalUsedFactionWarsKeys")
+                << ",\"fortressKeys\":" << number("_totalUsedFortressKeys")
+                << ",\"autoClimb\":" << (model.has_field(rewards, "_isAutoClimb") && property_bool(model, rewards, "_isAutoClimb") ? "true" : "false")
+                << ",\"gems\":" << number("_totalUsedGems")
+                << ",\"energy\":" << number("_totalUsedEnergy") << '}';
+        }
+    } catch (const std::exception& error) {
+        out << ",\"backgroundError\":\"" << json_escape(error.what()) << '"';
+    }
+    return out.str();
+}
+
+// ---------------------------------------------------------------------------
+// Exploring a screen before a feature is built on it (a developer's tool, used
+// on a live client to try each step the way a player would): what a context
+// offers the views - its commands (Context._delegates, the buttons), values
+// (_properties), child contexts (_childContextes) and lists (_collections) - and
+// one of those commands run as a click. The daily run never uses it.
+//   probe ids: [root, depth + 1, path + 1 ...]   poke ids: [root, command + 1, path + 1 ..., class hash]
+//   root: a tracked screen kind + 1, or 1000 + n for the n-th active view's context
+//   (probe root 999 lists the active views). A path step picks a child by its "i";
+//   a list's step is followed by the item's index.
+// ---------------------------------------------------------------------------
+constexpr int kProbeViews = 999, kProbeViewFirst = 1000;
+
+// Dictionary<reference key, reference value> entries in storage order.
+std::vector<std::pair<void*, void*>> dictionary_objects(const ManagedRuntime& model, void* dictionary,
+                                                        std::size_t limit = 512) {
+    std::vector<std::pair<void*, void*>> result;
+    if (!dictionary) return result;
+    const bool modern = model.has_field(dictionary, "_entries");
+    void* entries = model.get<void*>(dictionary, modern ? "_entries" : "entries");
+    const int count = model.get<int>(dictionary, modern ? "_count" : "count");
+    if (!entries || count < 0 || static_cast<std::size_t>(count) > limit) return result;
+    void* entry_class = model.api<void* (*)(void*)>("il2cpp_class_get_element_class")(model.object_class(entries));
+    const auto size = static_cast<std::size_t>(model.api<int (*)(void*)>("il2cpp_class_array_element_size")(entry_class));
+    auto offset = [&](const char* name) -> std::size_t {
+        void* field = model.api<void* (*)(void*, const char*)>("il2cpp_class_get_field_from_name")(entry_class, name);
+        if (!field) throw std::runtime_error(std::string("Dictionary entry has no ") + name);
+        return model.api<std::size_t (*)(void*)>("il2cpp_field_get_offset")(field) - 16;
+    };
+    const std::size_t hash = offset("hashCode"), key = offset("key"), value = offset("value");
+    const auto length = model.api<std::uintptr_t (*)(void*)>("il2cpp_array_length")(entries);
+    const auto header = static_cast<std::size_t>(model.api<std::uintptr_t (*)()>("il2cpp_array_object_header_size")());
+    auto* data = static_cast<unsigned char*>(entries) + header;
+    for (std::size_t i = 0; i < static_cast<std::size_t>(count) && i < length; ++i) {
+        auto* entry = data + i * size;
+        if (*reinterpret_cast<int*>(entry + hash) < 0) continue;
+        result.emplace_back(*reinterpret_cast<void**>(entry + key), *reinterpret_cast<void**>(entry + value));
+    }
+    return result;
+}
+
+std::string probe_class_name(const ManagedRuntime& model, void* object) {
+    const char* name = object ? model.api<const char* (*)(void*)>("il2cpp_class_get_name")(model.object_class(object))
+                              : nullptr;
+    return name ? name : "?";
+}
+
+// A boxed value as JSON: numbers, booleans, strings; an enum as "Type:value"; else "<Type>".
+std::string probe_value_json(const ManagedRuntime& model, void* value) {
+    if (!value) return "null";
+    void* klass = model.object_class(value);
+    const std::string type = probe_class_name(model, value);
+    auto number = [](double v) {
+        if (!std::isfinite(v)) return std::string("null");
+        std::ostringstream text;
+        text << v;
+        return text.str();
+    };
+    if (type == "Boolean") return model.unbox<bool>(value) ? "true" : "false";
+    if (type == "Int32") return std::to_string(model.unbox<int>(value));
+    if (type == "Int64") return std::to_string(model.unbox<long long>(value));
+    if (type == "Single") return number(model.unbox<float>(value));
+    if (type == "Double") return number(model.unbox<double>(value));
+    if (type == "String") return '"' + json_escape(model.string_value(value)) + '"';
+    if (model.api<bool (*)(void*)>("il2cpp_class_is_enum")(klass)) {
+        const int size = model.api<int (*)(void*, std::uint32_t*)>("il2cpp_class_value_size")(klass, nullptr);
+        long long raw = size == 1 ? model.unbox<unsigned char>(value) : size == 2 ? model.unbox<short>(value)
+                      : size == 8 ? model.unbox<long long>(value) : model.unbox<int>(value);
+        return '"' + json_escape(type) + ':' + std::to_string(raw) + '"';
+    }
+    return "\"<" + json_escape(type) + ">\"";
+}
+
+struct ProbeChild { std::string name; void* context; void* list; };
+
+std::vector<void*> probe_list_items(const ManagedRuntime& model, void* collection) {
+    if (!collection) return {};
+    if (model.has_field(collection, "_list")) return managed_items(model, model.get<void*>(collection, "_list"), 512);
+    return {};
+}
+
+std::vector<ProbeChild> probe_children(const ManagedRuntime& model, void* context) {
+    std::vector<ProbeChild> children;
+    if (model.has_field(context, "_childContextes"))
+        for (const auto& [key, child] : dictionary_objects(model, model.get<void*>(context, "_childContextes")))
+            if (child) children.push_back({model.string_value(key), child, nullptr});
+    if (model.has_field(context, "_collections"))
+        for (const auto& [key, list] : dictionary_objects(model, model.get<void*>(context, "_collections")))
+            if (list) children.push_back({model.string_value(key), nullptr, list});
+    return children;
+}
+
+std::vector<std::pair<std::string, void*>> probe_commands(const ManagedRuntime& model, void* context) {
+    std::vector<std::pair<std::string, void*>> commands;
+    if (model.has_field(context, "_delegates"))
+        for (const auto& [key, command] : dictionary_objects(model, model.get<void*>(context, "_delegates")))
+            commands.emplace_back(model.string_value(key), command);
+    return commands;
+}
+
+void probe_context_json(std::ostringstream& out, const ManagedRuntime& model, raid::capture::ScopedManagedRoots& roots,
+                        void* context, int depth) {
+    roots.keep(context);
+    out << "{\"class\":\"" << json_escape(probe_class_name(model, context)) << "\",\"enabled\":"
+        << (context_enabled(model, context) ? "true" : "false") << ",\"commands\":[";
+    int count = 0;
+    for (const auto& [name, command] : probe_commands(model, context))
+        out << (count++ ? "," : "") << '"' << json_escape(name) << '"';
+    out << "],\"values\":{";
+    count = 0;
+    if (model.has_field(context, "_properties")) {
+        for (const auto& [key, property] : dictionary_objects(model, model.get<void*>(context, "_properties"))) {
+            std::string value = "null";
+            try {
+                value = property ? probe_value_json(model, model.call(property, "get_Value")) : "null";
+            } catch (const std::exception&) {
+                value = "\"<error>\"";
+            }
+            out << (count++ ? "," : "") << '"' << json_escape(model.string_value(key)) << "\":" << value;
+        }
+    }
+    out << "},\"children\":[";
+    const auto children = probe_children(model, context);
+    for (std::size_t i = 0; i < children.size(); ++i) {
+        out << (i ? "," : "") << "{\"i\":" << i << ",\"name\":\"" << json_escape(children[i].name) << '"';
+        if (children[i].context) {
+            if (depth > 0) {
+                out << ",\"context\":";
+                probe_context_json(out, model, roots, children[i].context, depth - 1);
+            } else {
+                out << ",\"class\":\"" << json_escape(probe_class_name(model, children[i].context)) << '"';
+            }
+        } else {
+            const auto items = probe_list_items(model, children[i].list);
+            out << ",\"count\":" << items.size();
+            if (depth > 0) {
+                out << ",\"items\":[";
+                for (std::size_t item = 0; item < items.size() && item < 8; ++item) {
+                    out << (item ? "," : "");
+                    if (items[item]) probe_context_json(out, model, roots, items[item], depth - 1);
+                    else out << "null";
+                }
+                out << ']';
+            }
+        }
+        out << '}';
+    }
+    out << "]}";
+}
+
+// The active views' contexts (Client.MVVM.Base.View.BaseView), in the order Unity lists them.
+std::vector<void*> probe_view_contexts(const ManagedRuntime& model, raid::capture::ScopedManagedRoots& roots) {
+    std::vector<void*> contexts;
+    void* base_view = model.klass_anywhere("Client.MVVM.Base.View", "BaseView");
+    void* unity_object = model.klass_anywhere("UnityEngine", "Object");
+    if (!base_view || !unity_object) return contexts;
+    void* views = model.invoke(model.method_exact(unity_object, "FindObjectsOfType", {"System.Type"}), nullptr,
+                               {model.type_object(base_view)});
+    if (!views || !roots.keep(views)) return contexts;
+    for (void* view : managed_items(model, views, 8192)) {
+        void* context = view ? model.get<void*>(view, "<Context>k__BackingField") : nullptr;
+        if (context && std::find(contexts.begin(), contexts.end(), context) == contexts.end() && roots.keep(context))
+            contexts.push_back(context);
+    }
+    return contexts;
+}
+
+int probe_hash(const std::string& text) {  // FNV-1a, 31 bits (a request id must be positive)
+    std::uint32_t hash = 2166136261u;
+    for (const unsigned char c : text) hash = (hash ^ c) * 16777619u;
+    return static_cast<int>(hash & 0x7FFFFFFF) | 1;
+}
+
+void probe_ui(const BonusRequest& request, int mode) {
+    if (!g_shared_state) return;
+    const bool poke = mode == 1, set = mode == 2;
+    raid::capture::ScopedManagedRoots roots(capture_root_api());
+    std::ostringstream output;
+    output << "{\"schema\":1,\"type\":\"" << (set ? "ui_set" : poke ? "ui_poke" : "ui_probe") << "\",\"nonce\":" << request.nonce
+           << ",\"observedAtTick\":" << GetTickCount64();
+    auto finish = [&](const char* status, const std::string& reason) {
+        output << ",\"status\":\"" << status << '"';
+        if (!reason.empty()) output << ",\"reason\":\"" << json_escape(reason) << '"';
+        output << '}';
+        publish_shared_json(g_shared_state->team_data, output.str());
+    };
+    if (!roots.ready()) return finish("unavailable", "roots_unavailable");
+    ManagedRuntime model(GetModuleHandleW(L"GameAssembly.dll"), g_api.domain_get());
+    const int count = static_cast<int>(request.count);
+    const int root = count >= 1 ? request.hero_ids[0] : 0;
+    const int second = count >= 2 ? request.hero_ids[1] - 1 : 0;
+    // A poke's last id: the target's class name hash; a set's: the new value + 1, then that hash.
+    const int path_end = set ? count - 2 : poke ? count - 1 : count;
+    const char* step = "root";
+    try {
+        void* context = nullptr;
+        if (root == kProbeViews) {
+            output << ",\"views\":[";
+            const auto contexts = probe_view_contexts(model, roots);
+            for (std::size_t i = 0; i < contexts.size(); ++i)
+                output << (i ? "," : "") << "{\"n\":" << i << ",\"class\":\"" << json_escape(probe_class_name(model, contexts[i]))
+                       << "\",\"enabled\":" << (context_enabled(model, contexts[i]) ? "true" : "false") << '}';
+            output << ']';
+            return finish("captured", "");
+        }
+        if (root >= kProbeViewFirst) {
+            const auto contexts = probe_view_contexts(model, roots);
+            const auto n = static_cast<std::size_t>(root - kProbeViewFirst);
+            if (n >= contexts.size()) return finish("rejected", "no_such_view");
+            context = contexts[n];
+        } else if (root >= 1 && root <= kUiScreens) {
+            context = ui_screen(model, roots, root - 1);
+            if (!context) return finish("rejected", std::string("not_on_") + kUiScreenNames[root - 1]);
+        } else {
+            return finish("rejected", "bad_request");
+        }
+        step = "path";
+        output << ",\"path\":[";
+        for (int i = 2; i < path_end; ++i) {
+            const int index = request.hero_ids[i] - 1;
+            output << (i > 2 ? "," : "") << index;
+            const auto children = probe_children(model, context);
+            if (index < 0 || static_cast<std::size_t>(index) >= children.size()) {
+                output << ']';
+                return finish("rejected", "bad_path");
+            }
+            if (children[index].context) {
+                context = children[index].context;
+                continue;
+            }
+            const auto items = probe_list_items(model, children[index].list);
+            if (++i >= path_end) {
+                output << ']';
+                return finish("rejected", "path_ends_at_list");
+            }
+            const int item = request.hero_ids[i] - 1;
+            output << ',' << item;
+            if (item < 0 || static_cast<std::size_t>(item) >= items.size() || !items[item]) {
+                output << ']';
+                return finish("rejected", "bad_item");
+            }
+            context = items[item];
+        }
+        output << ']';
+        if (!context || !roots.keep(context)) return finish("unavailable", "no_context");
+        if (!poke && !set) {
+            step = "probe";
+            output << ",\"context\":";
+            probe_context_json(output, model, roots, context, second < 0 ? 0 : (second > 4 ? 4 : second));
+            return finish("captured", "");
+        }
+        step = set ? "set" : "poke";
+        const std::string klass = probe_class_name(model, context);
+        if (set) {
+            // A checkbox: a Boolean value its view binds both ways, set as a click on it sets it.
+            if (count < 4 || request.hero_ids[count - 1] != probe_hash(klass))
+                return finish("rejected", "class_changed:" + klass);
+            const bool value = request.hero_ids[count - 2] == 2;
+            const auto properties = model.has_field(context, "_properties")
+                ? dictionary_objects(model, model.get<void*>(context, "_properties")) : decltype(dictionary_objects(model, nullptr)){};
+            if (second < 0 || static_cast<std::size_t>(second) >= properties.size()) return finish("rejected", "bad_value");
+            const std::string name = model.string_value(properties[second].first);
+            void* property = properties[second].second;
+            output << ",\"class\":\"" << json_escape(klass) << "\",\"value\":\"" << json_escape(name) << "\",\"to\":"
+                   << (value ? "true" : "false");
+            // Anything that buys may only be switched off.
+            if (value && (name.find("Buy") != std::string::npos || name.find("Gem") != std::string::npos ||
+                          name.find("Refill") != std::string::npos))
+                return finish("rejected", "refused_value");
+            if (!property || !roots.keep(property)) return finish("unavailable", "no_value");
+            void* current = model.call(property, "get_Value");
+            // The multi-battle window's battle count, within the window's own bounds (the fortress's
+            // count follows the multi-battle tickets, thousands, not its keys; live 2026-12-18): the
+            // request's value is the count plus one. Nothing else numeric is set.
+            // Cursed City's difficulty, as its HUD dropdown sets it (agent 2026121901), and the Grim
+            // Forest's, its HUD's dropdown (agent 2026121902): 1 Normal, 2 Hard.
+            if (current && probe_class_name(model, current) == "Int32" &&
+                (klass == "CursedCityHUDContext" || klass == "FoggyForestDifficultyDropdownContext") &&
+                name == "SelectedDifficulty") {
+                const int wanted = request.hero_ids[count - 2] - 1;
+                if (wanted != 1 && wanted != 2) return finish("rejected", "out_of_range");
+                {
+                    ScopedInternalAction internal;
+                    int raw = wanted;
+                    model.call(property, "Set", {&raw, nullptr});
+                }
+                output << ",\"now\":" << property_int(model, context, "_selectedDifficulty");
+                diagnostic("ui_set " + klass + " " + name + " " + std::to_string(wanted));
+                return finish("set", "");
+            }
+            if (current && probe_class_name(model, current) == "Int32") {
+                if (klass != "AutoBattleSettingsOverlayContext" || name != "TicketsCount")
+                    return finish("rejected", "refused_value");
+                const int wanted = request.hero_ids[count - 2] - 1;
+                const long long low = property_int(model, context, "_minTicketsCount");
+                const long long high = property_int(model, context, "_maxTicketsCount");
+                if (wanted < low || wanted > high) return finish("rejected", "out_of_range");
+                {
+                    ScopedInternalAction internal;
+                    int raw = wanted;
+                    model.call(property, "Set", {&raw, nullptr});
+                }
+                output << ",\"now\":" << property_int(model, context, "_ticketsCount");
+                diagnostic("ui_set " + klass + " " + name + " " + std::to_string(wanted));
+                return finish("set", "");
+            }
+            if (!current || probe_class_name(model, current) != "Boolean") return finish("rejected", "not_a_checkbox");
+            {
+                ScopedInternalAction internal;
+                bool raw = value;
+                model.call(property, "Set", {&raw, nullptr});  // Property<T>.Set(value, sender): the view's write
+            }
+            void* after = model.call(property, "get_Value");
+            output << ",\"now\":" << (after && model.unbox<bool>(after) ? "true" : "false");
+            diagnostic("ui_set " + klass + " " + name + (value ? " true" : " false"));
+            return finish("set", "");
+        }
+        if (count < 3 || request.hero_ids[count - 1] != probe_hash(klass))
+            return finish("rejected", "class_changed:" + klass);
+        const auto commands = probe_commands(model, context);
+        if (second < 0 || static_cast<std::size_t>(second) >= commands.size()) return finish("rejected", "bad_command");
+        const auto& [name, command] = commands[second];
+        output << ",\"class\":\"" << json_escape(klass) << "\",\"command\":\"" << json_escape(name) << '"';
+        // Refilling is allowed only through the checked, one-unit action below.
+        if (klass == "ResourceMultiRefillButtonsContext") return finish("rejected", "refused_command");
+        // Never anything that spends or buys: exploring stays on free steps.
+        for (const char* word : {"Buy", "buy", "Purchase", "Gem", "Refill", "Pay", "Offer", "Sell", "Delete", "Remove"})
+            if (name.find(word) != std::string::npos) return finish("rejected", "refused_command");
+        // A multi-battle starts only with the window's gem options off: auto-refill of energy and
+        // auto-buy of fortress keys spend gems on every battle that runs short.
+        if (klass == "AutoBattleSettingsOverlayContext" && name.rfind("OnStart", 0) == 0 &&
+            (property_bool(model, context, "_autoBuyEnergy") || property_bool(model, context, "_autoBuyFortressKeys")))
+            return finish("rejected", "gem_option_on");
+        if (!command || !roots.keep(command)) return finish("unavailable", "no_command");
+        void* invoke = model.api<void* (*)(void*, const char*, int)>("il2cpp_class_get_method_from_name")(
+            model.object_class(command), "Invoke", 0);
+        if (!invoke) return finish("rejected", "command_takes_arguments");
+        {
+            ScopedInternalAction internal;
+            model.invoke(invoke, command);
+        }
+        diagnostic("ui_poked " + klass + " " + name);
+        return finish("pressed", "");
+    } catch (const std::exception& error) {
+        return finish("unavailable", std::string(step) + ": " + error.what());
+    }
+}
+
+// Compare the same values shown by the public UI probe on the game thread, at click time.
+std::string shown_value(const ManagedRuntime& model, void* context, const char* name) {
+    if (context && model.has_field(context, "_properties"))
+        for (const auto& [key, property] : dictionary_objects(model, model.get<void*>(context, "_properties")))
+            if (property && model.string_value(key) == name)
+                return probe_value_json(model, model.call(property, "get_Value"));
+    return {};
+}
+
+bool score_energy(const ManagedRuntime& model, raid::capture::ScopedManagedRoots& roots, const BonusRequest& r) {
+    // [action, account, stage, squad stamp, minimum energy for one run, approved price + 1]
+    if (r.count != 6 || capture_account_user_id(refresh_app_model_instance()) != r.hero_ids[1] ||
+        ui_screen(model, roots, kUiMessageBox) || ui_screen(model, roots, kUiAutoBattle)) return false;
+    const int action = r.hero_ids[0];
+    void* selection = ui_screen(model, roots, kUiPveSelection);
+    if (!selection) return false;
+    void* id = model.call(selection, "get_StageId");
+    if (!id || model.unbox<int>(id) != r.hero_ids[2] || squad_stamp(selection_ids(model, selection)) != r.hero_ids[3])
+        return false;
+    void* offer = nullptr;
+    void* add = nullptr;
+    for (void* view : probe_view_contexts(model, roots)) {
+        if (object_has_class_name(view, "ResourceMultiRefillOverlayContext") && context_enabled(model, view)) {
+            if (offer) return false;
+            offer = view;
+        }
+        if (action == kOpenEnergy && object_has_class_name(view, "UserResourceContext") && context_enabled(model, view)
+            && shown_value(model, view, "IconUrl") == "\"UI/ResourceIcons/Energy\""
+            && shown_value(model, view, "CanAddResource") == "true") add = view;
+    }
+    if (action == kOpenEnergy)
+        return !offer && add && press_command(model, add, "OnAddClick");
+    if (!offer || shown_value(model, offer, "IconUrl") != "\"UI/Icons/Bmi/ResourceEnergyMax\"") return false;
+    if (action == kCloseEnergy) return press_command(model, offer, "Close");
+    auto child = [&](void* parent, const char* name) -> void* {
+        if (parent) for (const auto& entry : probe_children(model, parent))
+            if (entry.name == name) return entry.context;
+        return nullptr;
+    };
+    void* slider = child(offer, "Slider");
+    void* buttons = child(offer, "Buttons");
+    if (!slider || !buttons || !object_has_class_name(buttons, "ResourceMultiRefillButtonsContext")
+        || shown_value(model, slider, "Value") != "1") return false;
+    const auto inbox = shown_value(model, offer, "InboxCount");
+    const auto tab = shown_value(model, offer, "ToggleState");
+    const bool paid = action == kGemEnergy;
+    if (paid) {
+        if (tab != "1" || inbox != "0" || r.hero_ids[5] != 41 || shown_value(model, buttons, "CanPurchase") != "true")
+            return false;
+        void* price = child(buttons, "Price");
+        if (!price) return false;
+        bool verified = false;
+        for (const auto& entry : probe_children(model, price)) {
+            if (entry.name != "Resources") continue;
+            const auto list = probe_list_items(model, entry.list);
+            verified = list.size() == 1 && shown_value(model, list[0], "IconUrl") == "\"UI/ResourceIcons/Gem\""
+                       && shown_value(model, list[0], "Count") == "\"40\"";
+        }
+        if (!verified) return false;
+    } else if (action != kInboxEnergy || r.hero_ids[5] != 1 || tab != "0" || inbox.empty()
+               || inbox[0] < '1' || inbox[0] > '9' || inbox.find_first_not_of("0123456789") != std::string::npos)
+        return false;
+    {
+        AccountRead account;
+        const auto energy = account_resource(model, account.user, kResourceEnergy);
+        if (energy < 0 || energy >= r.hero_ids[4] || r.hero_ids[4] > 100 ||
+            (paid && account_resource(model, account.user, kResourceGem) < 40)) return false;
+    }
+    return press_command(model, buttons, paid ? "OnPurchaseClick" : "OnClaimClick");
+}
+
+void press_ui(const BonusRequest& request) {
+    if (!g_shared_state) return;
+    raid::capture::ScopedManagedRoots roots(capture_root_api());
+    const int action = request.count >= 1 ? request.hero_ids[0] : 0;
+    const int argument = request.count >= 2 ? request.hero_ids[1] - 1 : 0;  // sent plus one: ids are positive
+    const int option = request.count >= 3 ? request.hero_ids[2] - 1 : 0;    // a second and third value, likewise
+    const int option2 = request.count >= 4 ? request.hero_ids[3] - 1 : 0;
+    std::ostringstream output;
+    output << "{\"schema\":1,\"type\":\"ui_press\",\"nonce\":" << request.nonce
+           << ",\"observedAtTick\":" << GetTickCount64() << ",\"action\":" << action << ",\"argument\":" << argument;
+    auto finish = [&](const char* status, const std::string& reason) {
+        output << ",\"status\":\"" << status << '"';
+        if (!reason.empty()) output << ",\"reason\":\"" << json_escape(reason) << '"';
+        output << '}';
+        publish_shared_json(g_shared_state->team_data, output.str());
+    };
+    if (!roots.ready()) return finish("unavailable", "roots_unavailable");
+    ManagedRuntime model(GetModuleHandleW(L"GameAssembly.dll"), g_api.domain_get());
+    const char* step = "battle_state";
+    // The screen must show; its child context (a field) or itself gets the press.
+    auto press = [&](int kind, const char* child, const char* command) {
+        void* screen = ui_screen(model, roots, kind);
+        if (!screen) return finish("rejected", std::string("not_on_") + kUiScreenNames[kind]);
+        void* target = child ? model.get<void*>(screen, child) : screen;
+        if (!target || !roots.keep(target)) return finish("unavailable", std::string("no_") + (child ? child : "screen"));
+        if (!press_command(model, target, command)
+            && !(std::strcmp(command, "Close") == 0 && press_handler(model, target, "Close")))
+            return finish("unavailable", std::string("no_command_") + command);
+        diagnostic(std::string("ui_pressed ") + kUiScreenNames[kind] + " " + command + " " + std::to_string(argument));
+        finish("pressed", "");
+    };
+    try {
+        if (read_battle_activity(model).active()) return finish("rejected", "in_battle");
+        step = "press";
+        switch (action) {
+        case kOpenEnergy: case kInboxEnergy: case kGemEnergy: case kCloseEnergy:
+            if (!score_energy(model, roots, request)) return finish("rejected", "energy_check_failed");
+            return finish("pressed", "");
+        case kUiPressVillageBattle: return press(kUiVillage, "_battleMap", "WorldMapClick");
+        case kUiPressMenuCampaign: return press(kUiBattleMenu, "_adventure", "OnClick");
+        case kUiPressMenuDungeons: return press(kUiBattleMenu, "_dungeon", "OnClick");
+        case kUiPressMenuArena: return press(kUiBattleMenu, "_arenas", "OnClick");
+        case kUiPressMenuFactionWars: return press(kUiBattleMenu, "_fractionWars", "OnClick");
+        case kUiPressFwRegion: {
+            void* map = ui_screen(model, roots, kUiFwMap);
+            if (!map) return finish("rejected", "not_on_fwMap");
+            void* entries = model.get<void*>(map, "_fractionRegions");
+            for (void* item : managed_items(model, entries ? model.get<void*>(entries, "_list") : nullptr, 32)) {
+                void* region = item ? model.get<void*>(item, "_region") : nullptr;
+                if (!region || model.get<int>(region, "Id") != argument) continue;
+                if (!roots.keep(item) || !press_command(model, item, "OnClick")) return finish("unavailable", "no_command_OnClick");
+                diagnostic("ui_pressed fwMap region " + std::to_string(argument));
+                return finish("pressed", "");
+            }
+            return finish("rejected", "region_not_on_map");
+        }
+        case kUiPressArenaEntry:
+            if (argument != kArenaClassic && argument != kArenaTag) return finish("rejected", "bad_request");
+            return press(kUiArenaMap, argument == kArenaClassic ? "_arena1x1" : "_arena3x3", "OnClick");
+        case kUiPressDungeonRegion: {
+            void* map = ui_screen(model, roots, kUiDungeonMap);
+            if (!map) return finish("rejected", "not_on_dungeonMap");
+            for (const char* field : kDungeonRegionFields) {
+                if (!model.has_field(map, field)) continue;
+                void* item = model.get<void*>(map, field);
+                if (!item || model.get<int>(item, "_setRegionTypeId") != argument) continue;
+                if (!roots.keep(item) || !press_command(model, item, "OnClick")) return finish("unavailable", "no_command_OnClick");
+                diagnostic("ui_pressed dungeonMap region " + std::to_string(argument));
+                return finish("pressed", "");
+            }
+            return finish("rejected", "region_not_on_map");
+        }
+        case kUiPressCampaignRegion: {
+            void* map = ui_screen(model, roots, kUiCampaignMap);
+            if (!map) return finish("rejected", "not_on_campaignMap");
+            for (int index = 1; index <= 12; ++index) {
+                const std::string field = "_region" + std::to_string(index);
+                if (!model.has_field(map, field.c_str())) continue;
+                void* item = model.get<void*>(map, field.c_str());
+                if (!item || model.get<int>(item, "_regionType") != argument) continue;
+                if (!roots.keep(item) || !press_command(model, item, "OnClick")) return finish("unavailable", "no_command_OnClick");
+                diagnostic("ui_pressed campaignMap region " + std::to_string(argument));
+                return finish("pressed", "");
+            }
+            return finish("rejected", "region_not_on_map");
+        }
+        case kUiPressStage: {
+            void* list = stage_list_screen(model, roots);
+            if (!list) return finish("rejected", "not_on_stages");
+            for (void* item : stage_items(model, list)) {
+                if (stage_item_id(model, item) != argument) continue;
+                g_pve_open_generation.store(g_pve_selection_generation.load(std::memory_order_acquire),
+                                            std::memory_order_release);
+                if (!roots.keep(item) || !press_command(model, item, "OnClick")) return finish("unavailable", "no_command_OnClick");
+                diagnostic("ui_pressed stage " + std::to_string(argument));
+                return finish("pressed", "");
+            }
+            return finish("rejected", "stage_not_listed");
+        }
+        case kUiPressDifficulty: {
+            void* owner = ui_screen(model, roots, kUiDungeonStages);
+            if (!owner) owner = ui_screen(model, roots, kUiCampaignHud);
+            if (!owner) {  // Faction Wars: its map HUD's dropdown (FactionWarsDifficultyIdClient 1 Normal, 2 Hard)
+                void* hud = ui_screen(model, roots, kUiFwHud);
+                owner = hud ? model.get<void*>(hud, "_dropdown") : nullptr;
+            }
+            // Doom Tower: its HUD's dropdown, the same property (DifficultyId 1 Normal, 2 Hard).
+            if (!owner) owner = ui_screen(model, roots, kUiTowerHud);
+            if (!owner) return finish("rejected", "no_difficulty");
+            if (argument < 1 || argument > 4) return finish("rejected", "bad_request");
+            // The dropdown's own change: its index into the property. Both screens listen to
+            // the property (OnDifficultyChanged on its OnChange: MapHUDContext from its
+            // constructor, DungeonsDialogContext from OnEnabled); there is no command.
+            void* property = model.get<void*>(owner, "_selectedDifficulty");
+            if (!property) return finish("unavailable", "no_difficulty_property");
+            // The property holds the DifficultyId itself (1 Normal .. 4 Nightmare), not a list
+            // index: both handlers pass its value to SetDifficulty / SetDungeonDifficultyCmd.
+            int value = argument;
+            {
+                ScopedInternalAction internal;
+                model.invoke(model.method(model.object_class(property), "Set", 2), property, {&value, nullptr});
+            }
+            diagnostic("ui_pressed difficulty " + std::to_string(argument));
+            return finish("pressed", "");
+        }
+        case kUiPressPveRestart:
+        case kUiPressPveLobby:
+        case kUiPressPveWorld: {
+            int kind = 0;
+            void* result = pve_result_screen(model, roots, &kind);
+            if (!result) return finish("rejected", "no_result");
+            if (pve_result_blocked(model, result)) return finish("waiting", "result_buttons_blocked");
+            if (action == kUiPressPveRestart)
+                g_pve_open_generation.store(g_pve_selection_generation.load(std::memory_order_acquire),
+                                            std::memory_order_release);
+            return press(kind, nullptr, action == kUiPressPveRestart ? "OnRestartPressed"
+                                        : action == kUiPressPveLobby ? "OnLobbyPressed" : "OnWorldPressed");
+        }
+        case kUiPressVillageBuilding: {
+            const char* field = argument == 1 ? "_portal" : argument == 2 ? "_market" : argument == 3 ? "_tavern"
+                              : argument == 4 ? "_forge" : nullptr;
+            if (!field) return finish("rejected", "bad_request");
+            void* village = ui_screen(model, roots, kUiVillageMain);
+            if (!village) return finish("rejected", "not_on_villageMain");
+            if (argument == 1) {
+                // The portal building has no click handler (PortalBuildingContext is no
+                // BuildingContext): a tap on it opens the portal dialog on its Summon tab,
+                // as the game's own portal shortcuts do (PortalClickerState.OpenPortal).
+                void* state_class = model.klass_anywhere("Client.ViewModel.Contextes.PortalDialog", "PortalDialogContextState");
+                if (!state_class) return finish("unavailable", "no_portal_state");
+                void* state = model.allocate(state_class, true);
+                model.set<int>(state, "Tab", 0);  // PortalTabsType.Summon
+                model.set<bool>(state, "UiVisibility", true);
+                void* view_model = model.klass_anywhere("Client.ViewModel", "AppViewModel");
+                void* routing = model.invoke(model.method(view_model, "get_Routing", 0), nullptr);
+                if (!routing) return finish("unavailable", "routing_unavailable");
+                int key = kViewPortalDialog;
+                {
+                    ScopedInternalAction internal;
+                    model.invoke(model.method(model.object_class(routing), "Open", 2), routing, {&key, state});
+                }
+                diagnostic("ui_pressed building _portal");
+                return finish("pressed", "");
+            }
+            void* building = model.get<void*>(village, field);
+            if (!building || !roots.keep(building)) return finish("unavailable", std::string("no_") + field);
+            // BuildingContext.OnClick: what a tap on the building runs (no view command).
+            if (!press_command(model, building, "OnClick") && !press_handler(model, building, "OnClick"))
+                return finish("unavailable", "no_handler_OnClick");
+            diagnostic(std::string("ui_pressed building ") + field);
+            return finish("pressed", "");
+        }
+        case kUiPressShard: {
+            void* portal = ui_screen(model, roots, kUiPortal);
+            if (!portal) return finish("rejected", "not_on_portal");
+            void* tab = model.get<void*>(portal, "_summonTab");
+            void* entries = tab ? model.get<void*>(tab, "_shards") : nullptr;
+            for (void* shard : managed_items(model, entries ? model.get<void*>(entries, "_list") : nullptr, 16)) {
+                if (!shard || property_int(model, shard, "_shardTypeId") != argument) continue;
+                if (!roots.keep(shard) || (!press_command(model, shard, "OnClick") && !press_handler(model, shard, "OnClick")))
+                    return finish("unavailable", "no_handler_OnClick");
+                diagnostic("ui_pressed shard " + std::to_string(argument));
+                return finish("pressed", "");
+            }
+            return finish("rejected", "shard_not_listed");
+        }
+        case kUiPressSummonOne: {
+            void* portal = ui_screen(model, roots, kUiPortal);
+            if (!portal) return finish("rejected", "not_on_portal");
+            if (property_bool(model, portal, "_uiBlocked")) return finish("waiting", "portal_busy");
+            void* tab = model.get<void*>(portal, "_summonTab");
+            if (!tab || property_int(model, tab, "_selectedShardTypeId") != argument) return finish("rejected", "other_shard");
+            if (!roots.keep(tab) || !press_command(model, tab, "SingleSummon")) return finish("unavailable", "no_command_SingleSummon");
+            diagnostic("ui_pressed summon " + std::to_string(argument));
+            return finish("pressed", "");
+        }
+        case kUiPressMarketBuy: {
+            void* market = ui_screen(model, roots, kUiMarket);
+            if (!market) return finish("rejected", "not_on_market");
+            void* entries = model.get<void*>(market, "_items");
+            for (void* slot : managed_items(model, entries ? model.get<void*>(entries, "_list") : nullptr, 32)) {
+                void* item = slot ? model.get<void*>(slot, "_magicShopItem") : nullptr;
+                if (!item || model.get<int>(item, "Id") != argument) continue;
+                if (!roots.keep(slot) || !press_command(model, slot, "BuyItem")) return finish("unavailable", "no_command_BuyItem");
+                diagnostic("ui_pressed market_buy " + std::to_string(argument));
+                return finish("pressed", "");
+            }
+            return finish("rejected", "item_gone");
+        }
+        case kUiPressConfirmMarketBuy: {
+            // Only the market's own purchase question: the button bound to its OnBuyItem.
+            void* box = ui_screen(model, roots, kUiMessageBox);
+            if (!box) return finish("rejected", "no_message_box");
+            void* button = message_box_button(model, box, "OnBuyItem");
+            if (!button || !roots.keep(button)) return finish("rejected", "not_a_market_purchase");
+            if (!press_command(model, button, "OnClick")) return finish("unavailable", "no_command_OnClick");
+            diagnostic("ui_pressed confirm_market_buy");
+            return finish("pressed", "");
+        }
+        case kUiPressPrizeBuy: {
+            // A market item that is not a champion opens the item window (live 2026-12-13: its
+            // buttons Cancel and Get, Get buys at once). Only a purchase (PrizeAction 1) paid in
+            // silver alone, at the price the market listed, with its one button besides Close.
+            void* prize = ui_screen(model, roots, kUiPrizeInfo);
+            if (!prize) return finish("rejected", "not_on_prize_info");
+            void* current = model.has_field(prize, "<CurrentState>k__BackingField")
+                                ? model.get<void*>(prize, "<CurrentState>k__BackingField") : nullptr;
+            if (!current || model.get<int>(current, "PrizeAction") != 1) return finish("rejected", "not_a_purchase");
+            void* price = model.get<void*>(current, "BuyPrice");
+            double silver = 0;
+            int kinds = 0;
+            for (const auto& [type, value] : dictionary_slots(model, price ? model.get<void*>(price, "RawValues") : nullptr, 16)) {
+                ++kinds;
+                if (type != kResourceSilver) return finish("rejected", "not_silver");
+                silver += *reinterpret_cast<double*>(value);
+            }
+            if (kinds != 1 || silver <= 0 || static_cast<long long>(silver + 0.5) != argument)
+                return finish("rejected", "other_price");
+            void* entries = model.get<void*>(prize, "_buttons");
+            void* buy = nullptr;
+            int others = 0;
+            for (void* button : managed_items(model, entries ? model.get<void*>(entries, "_list") : nullptr, 8)) {
+                void* click = button && model.has_field(button, "_onClick") ? model.get<void*>(button, "_onClick") : nullptr;
+                const MethodInfo* method = click && model.has_field(click, "method") ? model.get<const MethodInfo*>(click, "method") : nullptr;
+                const char* name = method ? g_api.method_get_name(method) : nullptr;
+                if (name && std::strcmp(name, "Close") == 0) continue;
+                ++others;
+                buy = button;
+            }
+            if (others != 1 || !buy || !roots.keep(buy)) return finish("rejected", "no_get_button");
+            if (!press_command(model, buy, "OnClick")) return finish("unavailable", "no_command_OnClick");
+            diagnostic("ui_pressed prize_buy " + std::to_string(argument));
+            return finish("pressed", "");
+        }
+        case kUiPressSummonLocation: {
+            // The portal's "summon to" switch, as a tap on it (SummonToBathhouseContext.HandleClick).
+            // The first switch to the Vault shows the game's notice (vaultConfirm).
+            void* portal = ui_screen(model, roots, kUiPortal);
+            if (!portal) return finish("rejected", "not_on_portal");
+            if (property_bool(model, portal, "_uiBlocked")) return finish("waiting", "portal_busy");
+            void* vault = model.get<void*>(portal, "_summonToBathhouse");
+            if (!vault || !roots.keep(vault)) return finish("unavailable", "no_summon_location");
+            const long long location = property_int(model, vault, "_buttonState");
+            if (location == argument) return finish("rejected", "already_there");
+            if (location != 1 && location != 2) return finish("rejected", "location_locked");
+            if (!press_command(model, vault, "HandleClick") && !press_handler(model, vault, "HandleClick"))
+                return finish("unavailable", "no_handler_HandleClick");
+            diagnostic("ui_pressed summon_location " + std::to_string(argument));
+            return finish("pressed", "");
+        }
+        case kUiPressVaultConfirm: {
+            void* notice = ui_screen(model, roots, kUiVaultConfirm);
+            if (!notice) return finish("rejected", "not_on_vaultConfirm");
+            if (!roots.keep(notice)
+                || (!press_command(model, notice, "OnContinue") && !press_handler(model, notice, "OnContinue")))
+                return finish("unavailable", "no_handler_OnContinue");
+            diagnostic("ui_pressed vault_confirm");
+            return finish("pressed", "");
+        }
+        case kUiPressMarketHeroBuy: {
+            // A market champion opens its page, no question: its Get button
+            // (HeroTypeInfoOverlayContext.TryBuyHero), only for the item asked for, for silver alone.
+            void* info = ui_screen(model, roots, kUiHeroInfo);
+            if (!info) return finish("rejected", "not_on_heroInfo");
+            void* item = model.get<void*>(info, "_magicShopItem");
+            if (!item || model.get<int>(item, "Id") != argument) return finish("rejected", "not_this_item");
+            const ShopPrice price = shop_item_price(model, item);
+            if (price.silver <= 0 || price.gems > 0 || price.other > 0) return finish("rejected", "not_silver");
+            if (model.get<bool>(info, "_purchaseInProgress")) return finish("waiting", "purchase_running");
+            if (!property_bool(model, info, "_isBuyButtonAvailable")) return finish("rejected", "no_buy_button");
+            if (!roots.keep(info)
+                || (!press_command(model, info, "TryBuyHero") && !press_handler(model, info, "TryBuyHero")))
+                return finish("unavailable", "no_handler_TryBuyHero");
+            diagnostic("ui_pressed market_hero_buy " + std::to_string(argument));
+            return finish("pressed", "");
+        }
+        case kUiPressHome: {
+            // Straight to the village, as the game's own ways home do: the routing opens the
+            // village (and its HUD) in place of the open dialogs. Screens only: nothing is sent.
+            void* view_model = model.klass_anywhere("Client.ViewModel", "AppViewModel");
+            void* routing = view_model ? model.invoke(model.method(view_model, "get_Routing", 0), nullptr) : nullptr;
+            if (!routing) return finish("unavailable", "routing_unavailable");
+            int key = kViewVillage;
+            {
+                ScopedInternalAction internal;
+                model.invoke(model.method(model.object_class(routing), "Open", 2), routing, {&key, nullptr});
+            }
+            diagnostic("ui_pressed home");
+            return finish("pressed", "");
+        }
+        case kUiPressTavernTab: {
+            // A tavern tab: the tab group writes its index into the property (OnActiveTabTypeChanged).
+            void* tavern = ui_screen(model, roots, kUiTavern);
+            if (!tavern) return finish("rejected", "not_on_tavern");
+            if (argument < 0 || argument > kTavernAscendTab) return finish("rejected", "bad_request");
+            void* property = model.get<void*>(tavern, "_activeTabType");
+            if (!property) return finish("unavailable", "no_tab_property");
+            int value = argument;
+            {
+                ScopedInternalAction internal;
+                model.invoke(model.method(model.object_class(property), "Set", 2), property, {&value, nullptr});
+            }
+            diagnostic("ui_pressed tavern_tab " + std::to_string(argument));
+            return finish("pressed", "");
+        }
+        case kUiPressOpenMixer: {
+            void* tavern = ui_screen(model, roots, kUiTavern);
+            if (!tavern) return finish("rejected", "not_on_tavern");
+            if (property_int(model, tavern, "_activeTabType") != kTavernAscendTab) return finish("rejected", "not_on_ascend_tab");
+            void* ascend = model.get<void*>(tavern, "_ascendTab");
+            if (!ascend || !roots.keep(ascend)) return finish("unavailable", "no_ascend_tab");
+            if (!property_bool(model, ascend, "_fuseFeatureIsAvailable")) return finish("rejected", "mixer_locked");
+            if (!press_command(model, ascend, "OnFuseButtonClick") && !press_handler(model, ascend, "OnFuseButtonClick"))
+                return finish("unavailable", "no_handler_OnFuseButtonClick");
+            diagnostic("ui_pressed open_mixer");
+            return finish("pressed", "");
+        }
+        case kUiPressMixerRecipe: {
+            void* mixer = ui_screen(model, roots, kUiMixer);
+            if (!mixer) return finish("rejected", "not_on_mixer");
+            if (mixer_source(model, mixer) != kMixerPotions) return finish("rejected", "not_the_potion_mixer");
+            void* entries = model.get<void*>(mixer, "_recipes");
+            for (void* item : managed_items(model, entries ? model.get<void*>(entries, "_list") : nullptr, 64)) {
+                bool has = false;
+                std::int32_t id = 0;
+                if (!item || !read_nullable_int_field(item, "_resourceTypeId", has, id) || !has || id != argument) continue;
+                if (!model.get<bool>(item, "_canBeSelected")) return finish("rejected", "recipe_unavailable");
+                // The item's own click command (live 2026-12-13: "OnItemSelect"; a call of its private
+                // OnSelect changed nothing). The item is the ingredient: its recipe makes the next grade.
+                if (!roots.keep(item) || !press_command(model, item, "OnItemSelect"))
+                    return finish("unavailable", "no_command_OnItemSelect");
+                diagnostic("ui_pressed mixer_recipe " + std::to_string(argument));
+                return finish("pressed", "");
+            }
+            return finish("rejected", "no_potion_recipe");
+        }
+        case kUiPressMixerOne: {
+            // A recipe picked shows 0 mixes (live 2026-12-13); its + makes it one. Only from 0, only
+            // on the recipe of the potion asked for.
+            void* mixer = ui_screen(model, roots, kUiMixer);
+            if (!mixer) return finish("rejected", "not_on_mixer");
+            if (mixer_source(model, mixer) != kMixerPotions) return finish("rejected", "not_the_potion_mixer");
+            void* recipe = model.get<void*>(mixer, "_selectedRecipe");
+            if (!recipe || resources_first(model, model.get<void*>(recipe, "ResourcesOutput")) != argument)
+                return finish("rejected", "other_potion");
+            if (property_int(model, mixer, "_sliderCount") != 0) return finish("rejected", "not_zero");
+            if (!roots.keep(mixer) || !press_command(model, mixer, "OnPlusButtonClick"))
+                return finish("unavailable", "no_command_OnPlusButtonClick");
+            diagnostic("ui_pressed mixer_one " + std::to_string(argument));
+            return finish("pressed", "");
+        }
+        case kUiPressMix: {
+            // Mix: one of the potion asked for, paid in silver and potions only.
+            void* mixer = ui_screen(model, roots, kUiMixer);
+            if (!mixer) return finish("rejected", "not_on_mixer");
+            if (mixer_source(model, mixer) != kMixerPotions) return finish("rejected", "not_the_potion_mixer");
+            void* recipe = model.get<void*>(mixer, "_selectedRecipe");
+            if (!recipe || resources_first(model, model.get<void*>(recipe, "ResourcesOutput")) != argument)
+                return finish("rejected", "other_potion");
+            // One mix (live 2026-12-13: the slider counts mixes, _selectedCount the ingredient potions).
+            if (property_int(model, mixer, "_sliderCount") != 1) return finish("rejected", "not_one");
+            void* price = model.get<void*>(recipe, "<Price>k__BackingField");
+            for (const auto& [type, value] : dictionary_slots(model, price ? model.get<void*>(price, "RawValues") : nullptr, 16))
+                if (type != kResourceSilver) return finish("rejected", "not_silver");
+            void* material = model.get<void*>(recipe, "<Material>k__BackingField");
+            for (const auto& [type, value] : dictionary_slots(model, material ? model.get<void*>(material, "RawValues") : nullptr, 16))
+                if (type < 101 || type > 143) return finish("rejected", "material_not_potions");  // Orb_MagicLow .. Orb_ArcaneHigh
+            if (!property_bool(model, mixer, "_isEnoughOrbs")) return finish("rejected", "not_enough_potions");
+            if (!roots.keep(mixer)
+                || (!press_command(model, mixer, "OnMixButtonClick") && !press_handler(model, mixer, "OnMixButtonClick")))
+                return finish("unavailable", "no_handler_OnMixButtonClick");
+            diagnostic("ui_pressed mix " + std::to_string(argument));
+            return finish("pressed", "");
+        }
+        case kUiPressTavernHero:
+        case kUiPressTavernBrew:
+        case kUiPressLevelUp:
+        case kUiPressTavernDeselect:
+        case kUiPressLevelUpDone: {
+            // The tavern's Level Up tab, as a player levels a champion with XP brews only (the user's
+            // rule of 2026-12-09): never a champion as material, never the XP Barrel.
+            void* tavern = ui_screen(model, roots, kUiTavern);
+            if (!tavern) return finish("rejected", "not_on_tavern");
+            const long long tab = property_int(model, tavern, "_activeTabType");
+            const bool ascending = tab == kTavernAscendTab
+                && (action == kUiPressTavernHero || action == kUiPressTavernDeselect || action == kUiPressLevelUpDone);
+            if (tab != kTavernLevelUpTab && !ascending) return finish("rejected", "not_on_level_up_tab");
+            void* level_up = tavern_level_up(model, tavern);
+            void* ascend = model.get<void*>(tavern, "_ascendTab");
+            if (!(ascending ? ascend : level_up) || !roots.keep(ascending ? ascend : level_up))
+                return finish("unavailable", "no_tavern_tab");
+            void* main = tavern_main_hero(model, tavern);
+            auto click = [&](void* target, const char* name, const std::string& what) {
+                if (!target || !roots.keep(target)
+                    || (!press_command(model, target, name) && !press_handler(model, target, name)))
+                    return finish("unavailable", std::string("no_handler_") + name);
+                diagnostic("ui_pressed " + what);
+                finish("pressed", "");
+            };
+            if (action == kUiPressTavernDeselect) {
+                if (!main) return finish("rejected", "no_champion_chosen");
+                return click(model.get<void*>(tavern, "<MainSlot>k__BackingField"), "OnDeselectClicked", "tavern_deselect");
+            }
+            if (action == kUiPressLevelUpDone) {
+                void* result = ascending ? model.get<void*>(ascend, "_successfulAscend") : model.get<void*>(level_up, "_successfulLevelUp");
+                if (!result || !context_enabled(model, result)) return finish("rejected", "no_level_up_result");
+                return click(result, "OnClick", ascending ? "ascend_done" : "level_up_done");
+            }
+            if (action == kUiPressTavernHero) {
+                // A tile clicked with a champion chosen would become a material: only with none.
+                if (main) return finish("rejected", model.get<int>(main, "Id") == argument ? "already_chosen" : "champion_chosen");
+                for (void* item : tavern_items(model, tavern)) {
+                    if (!item || tavern_item_type(model, item) != kTavernItemHero) continue;
+                    void* hero = model.get<void*>(item, "<Hero>k__BackingField");
+                    if (!hero || model.get<int>(hero, "Id") != argument) continue;
+                    if (!ascending && hero_max_level(model, hero)) return finish("rejected", "hero_max_level");
+                    return click(item, "OnItemClick", "tavern_hero " + std::to_string(argument));
+                }
+                return finish("rejected", "no_such_champion");
+            }
+            if (!main) return finish("rejected", "no_champion_chosen");
+            if (hero_max_level(model, main)) return finish("rejected", "hero_max_level");
+            if (model.get<bool>(level_up, "<LevelUpInProgress>k__BackingField")) return finish("rejected", "level_up_running");
+            const TavernMaterials chosen = tavern_materials(model, tavern);
+            if (chosen.heroes) return finish("rejected", "champion_as_material");
+            if (chosen.other_items) return finish("rejected", "not_a_brew");
+            const long long used = property_int(model, level_up, "_usedMaterialsCount");
+            if (action == kUiPressTavernBrew) {
+                if (argument < kBrewFirst || argument > kBrewLast) return finish("rejected", "not_a_brew");
+                if (chosen.brews || used != 0) return finish("rejected", "materials_chosen");
+                for (void* item : tavern_items(model, tavern)) {
+                    if (!item || tavern_item_type(model, item) != kTavernItemBrew || tavern_item_brew(item) != argument) continue;
+                    if (tavern_stack(model, item).first <= 0) return finish("rejected", "no_brews");
+                    if (property_bool(model, item, "_isLocked")) return finish("rejected", "brew_locked");
+                    return click(item, "OnItemClick", "tavern_brew " + std::to_string(argument));
+                }
+                return finish("rejected", "no_brews");
+            }
+            // Level Up: one XP brew and nothing else, for silver the account has. The brews chosen are
+            // counted on their tiles: _usedMaterialsCount stays 0 with a brew chosen (2026-12-11, live).
+            if (chosen.brews != 1) return finish("rejected", "not_one_brew");
+            const long long price = property_int(model, level_up, "_levelUpPrice");
+            long long silver = -1;
+            {
+                AccountRead account;
+                silver = account_resource(model, account.user, kResourceSilver);
+            }
+            if (price < 0 || silver < 0) return finish("unavailable", "silver_unread");
+            if (price > silver) return finish("rejected", "not_enough_silver");
+            return click(level_up, "OnLevelUpButtonClick", "level_up price=" + std::to_string(price));
+        }
+        case kUiPressForgeSet:
+        case kUiPressForgeRank:
+        case kUiPressForgeBoosterSlot:
+        case kUiPressForgeBooster:
+        case kUiPressForgeBoosterOff:
+        case kUiPressForgeBoostersBack:
+        case kUiPressForgeCraft: {
+            // The forge, as a player clicks it: a set, a star range, a booster slot, a booster in or
+            // out, Craft (one piece; never the multiple or quick craft). Nothing while a craft runs.
+            void* dialog = ui_screen(model, roots, kUiForge);
+            if (!dialog) return finish("rejected", "not_on_forge");
+            void* tab = forge_tab(model, dialog);
+            if (!tab || !roots.keep(tab)) return finish("unavailable", "no_forge_tab");
+            if (forge_busy(model, tab)) return finish("rejected", "craft_running");
+            auto click = [&](void* item, const char* handler, const char* what) {
+                if (!item || !roots.keep(item)) return finish("unavailable", "no_item");
+                if (!press_command(model, item, handler) && !press_handler(model, item, handler))
+                    return finish("unavailable", std::string("no_handler_") + handler);
+                diagnostic(std::string("ui_pressed ") + what + " " + std::to_string(argument));
+                return finish("pressed", "");
+            };
+            if (action == kUiPressForgeBoostersBack) return click(tab, "BoosterTabClosed", "forge_boosters_back");
+            if (action == kUiPressForgeSet) {
+                for (void* item : forge_sets(model, tab))
+                    if (item && model.get<int>(item, "_setKindId") == argument) return click(item, "OnClick", "forge_set");
+                return finish("rejected", "set_not_listed");
+            }
+            if (action == kUiPressForgeRank) {
+                for (void* item : forge_ranks(model, tab))
+                    if (item && model.get<int>(item, "_rankVariationId") == argument) return click(item, "OnClick", "forge_rank");
+                return finish("rejected", "rank_not_listed");
+            }
+            if (action == kUiPressForgeBoosterSlot) {
+                for (void* slot : forge_booster_slots(model, tab))
+                    if (slot && model.get<int>(slot, "ForgeCharmTypeId") == argument) return click(slot, "OnClick", "forge_booster_slot");
+                return finish("rejected", "slot_not_shown");
+            }
+            if (action == kUiPressForgeBooster || action == kUiPressForgeBoosterOff) {
+                // One booster at most, and only one the account holds that the recipe takes.
+                for (const auto& [item, type] : forge_boosters(model, tab)) {
+                    if (model.get<int>(item, "_id") != argument) continue;
+                    const bool selected = property_bool(model, item, "_isSelected");
+                    if (action == kUiPressForgeBoosterOff)
+                        return selected ? click(item, "Deselect", "forge_booster_off") : finish("rejected", "booster_not_chosen");
+                    if (selected) return finish("rejected", "already_chosen");
+                    if (property_bool(model, item, "_isBlocked")) return finish("rejected", "booster_blocked");
+                    if (model.get<int>(item, "_count") <= 0) return finish("rejected", "no_boosters");
+                    if (forge_boosters_chosen(model, tab) > 0) return finish("rejected", "boosters_chosen");
+                    return click(item, "Use", "forge_booster");
+                }
+                return finish("rejected", "booster_not_listed");
+            }
+            // Craft: the recipe asked for is the one chosen, with exactly ids[2] boosters; paid in forge
+            // materials and silver only, all held; room in the artifact storage. The Craft button's own
+            // click (TryCraft) then: the game's checks and its questions run as for a player.
+            void* button = ui_screen(model, roots, kUiForgeCraft);
+            if (!button || !roots.keep(button)) return finish("rejected", "no_craft_button");
+            if (argument <= 0 || forge_selected_recipe(model, tab) != argument) return finish("rejected", "other_recipe");
+            const int boosters = forge_boosters_chosen(model, tab);
+            if (boosters != option) return finish("rejected", boosters > option ? "boosters_chosen" : "booster_missing");
+            std::string paid;
+            {
+                AccountRead account;
+                if (!account.user) return finish("unavailable", "user_unavailable");
+                const ForgeRecipe* found = nullptr;
+                const std::vector<ForgeRecipe> recipes = forge_recipes(model);
+                for (const ForgeRecipe& recipe : recipes)
+                    if (recipe.id == argument) found = &recipe;
+                if (!found) return finish("rejected", "no_such_recipe");
+                const ForgePrice price = forge_price(model, account.user, found->price);
+                if (!price.allowed) return finish("rejected", "not_forge_materials");
+                if (!price.held) return finish("rejected", "not_enough_materials");
+                if (!artifact_room(model, account.user)) return finish("rejected", "storage_full");
+                paid = resources_json(model, found->price);
+            }
+            if (!press_command(model, button, "TryCraft") && !press_handler(model, button, "TryCraft"))
+                return finish("unavailable", "no_handler_TryCraft");
+            diagnostic("ui_pressed forge_craft " + std::to_string(argument) + " boosters=" + std::to_string(option)
+                       + " price=" + paid);
+            return finish("pressed", "");
+        }
+        case kUiPressAscendSlider:
+        case kUiPressAscend: {
+            // The tavern's Ascend tab: the step slider moved with its own -/+ steps (one step, or all the
+            // way: the price then covers the whole ascension), and Ascend, paid in potions and silver only,
+            // all held, the slider where the run put it.
+            void* tavern = ui_screen(model, roots, kUiTavern);
+            if (!tavern) return finish("rejected", "not_on_tavern");
+            if (property_int(model, tavern, "_activeTabType") != kTavernAscendTab) return finish("rejected", "not_on_ascend_tab");
+            void* ascend = model.get<void*>(tavern, "_ascendTab");
+            void* slider = ascend ? model.get<void*>(ascend, "_slider") : nullptr;
+            if (!ascend || !slider || !roots.keep(ascend) || !roots.keep(slider)) return finish("unavailable", "no_ascend_tab");
+            if (!tavern_main_hero(model, tavern)) return finish("rejected", "no_champion_chosen");
+            if (argument != 0 && argument != 1) return finish("rejected", "bad_request");
+            auto at = [&] {
+                const long long value = property_int(model, slider, "Value");
+                return value == property_int(model, slider, argument ? "MaxValue" : "MinValue");
+            };
+            if (action == kUiPressAscendSlider) {
+                for (int step = 0; step < 12 && !at(); ++step)
+                    if (!press_handler(model, slider, argument ? "IncreaseByStep" : "DecreaseByStep"))
+                        return finish("unavailable", "no_slider_step");
+                if (!at()) return finish("rejected", "slider_stuck");
+                diagnostic("ui_pressed ascend_slider " + std::to_string(argument));
+                return finish("pressed", "");
+            }
+            if (!at()) return finish("rejected", "slider_elsewhere");
+            if (!property_bool(model, ascend, "_canBeAscended")) return finish("rejected", "cannot_ascend");
+            if (!ascend_price_payable(model, ascend)) return finish("rejected", "not_enough_potions");
+            if (!press_command(model, ascend, "OnAscendButtonClick") && !press_handler(model, ascend, "OnAscendButtonClick"))
+                return finish("unavailable", "no_handler_OnAscendButtonClick");
+            diagnostic("ui_pressed ascend " + std::to_string(argument) + " required=" + ascend_required_json(model, ascend));
+            return finish("pressed", "");
+        }
+        case kUiPressArtifactOpen: {
+            // The Power Up screen of a piece no champion wears, as the piece's own Power Up button opens
+            // it: the routing, on the client (nothing is sent). 0: the cheapest free piece of ids[2]
+            // (kPieces*; ids[3]: a quest's target level), else the piece ids[1] as that kind allows.
+            int id = argument;
+            {
+                AccountRead account;
+                if (!account.user) return finish("unavailable", "user_unavailable");
+                const ArtifactPool pool = artifact_pool(model, account.user);
+                void* artifact = id ? artifact_by_id(model, pool, id) : cheapest_free_artifact(model, pool, account.user, option, option2);
+                if (!artifact) {
+                    int activated = 0, worn = 0, read_only = 0, maxed = 0, accessories = 0;
+                    for (void* item : pool.items) {
+                        if (!item) continue;
+                        activated += model.get<bool>(item, "_isActivated") ? 1 : 0;
+                        worn += std::binary_search(pool.worn.begin(), pool.worn.end(), model.get<int>(item, "_id")) ? 1 : 0;
+                        read_only += model.get<bool>(item, "<ReadOnly>k__BackingField") ? 1 : 0;
+                        maxed += model.get<int>(item, "_level") >= kArtifactMaxLevel ? 1 : 0;
+                        accessories += artifact_is_accessory(model, item) ? 1 : 0;
+                    }
+                    const std::string detail = "pieces=" + std::to_string(pool.items.size()) + " cached=" + std::to_string(pool.cached) + " listed="
+                               + std::to_string(pool.listed) + " updated=" + std::to_string(pool.updated) + " deleted="
+                               + std::to_string(pool.deleted) + " worn_ids="
+                               + std::to_string(pool.worn.size()) + " activated=" + std::to_string(activated) + " worn="
+                               + std::to_string(worn) + " readOnly=" + std::to_string(read_only) + " maxed="
+                               + std::to_string(maxed) + " accessories=" + std::to_string(accessories) + " kind="
+                               + std::to_string(option) + " toward=" + std::to_string(option2);
+                    diagnostic("artifact_pick_none " + detail);
+                    output << ",\"detail\":\"" << json_escape(detail) << '"';  // in the answer: the log keeps it
+                    return finish("rejected", id ? "no_such_artifact" : option == kPiecesJunk ? "no_junk_artifact" : "no_artifact");
+                }
+                if (!artifact_free(model, pool, artifact)) return finish("rejected", "artifact_worn");
+                if (option == kPiecesJunk ? !artifact_junk(model, pool, account.user, artifact)
+                                          : model.get<int>(artifact, "_level") >= kArtifactMaxLevel)
+                    return finish("rejected", option == kPiecesJunk ? "not_junk" : "artifact_max_level");
+                id = model.get<int>(artifact, "_id");
+            }
+            void* overlay = model.klass_anywhere("Client.ViewModel.Contextes.ArtifactsUpgrade", "ArtifactUpgradeOverlayContext");
+            void* state = model.allocate(model.nested_class(overlay, "State"), true);
+            if (!state || !roots.keep(state)) return finish("unavailable", "no_state");
+            model.set<int>(state, "ArtifactId", id);
+            model.set<int>(state, "SelectedTab", 0);  // ArtifactUpgradeTab.ArtifactPowerUp
+            model.set<bool>(state, "LimitedMode", false);
+            // An overlay, opened by the overlay manager as the piece's own Power Up button does: the
+            // routing refuses it ("not registered in routing table", 2026-12-11 live).
+            void* view_model = model.klass_anywhere("Client.ViewModel", "AppViewModel");
+            void* overlays = view_model ? model.invoke(model.method(view_model, "get_Overlays", 0), nullptr) : nullptr;
+            if (!overlays || !roots.keep(overlays)) return finish("unavailable", "overlays_unavailable");
+            int key = kViewArtifactPowerUp;
+            {
+                ScopedInternalAction internal;
+                model.invoke(model.method(model.object_class(overlays), "Open", 2), overlays, {&key, state});
+            }
+            diagnostic("ui_pressed artifact_open " + std::to_string(id));
+            return finish("pressed", "");
+        }
+        case kUiPressArtifactPowerUp: {
+            // One attempt (Power Up; never the run of attempts to a level or the instant upgrade for
+            // gems), of the piece asked for: worn by no champion, below the top level, for silver held.
+            void* overlay = ui_screen(model, roots, kUiArtifactUpgrade);
+            if (!overlay) return finish("rejected", "not_on_artifactUpgrade");
+            if (argument <= 0 || artifact_upgrade_id(model, overlay) != argument) return finish("rejected", "other_artifact");
+            if (property_int(model, overlay, "_activeTab") != 0) return finish("rejected", "not_on_power_up_tab");
+            if (artifact_upgrade_busy(model, overlay)) return finish("rejected", "upgrade_running");
+            void* upgrade = model.get<void*>(overlay, "_upgradeContext");
+            if (!upgrade || !roots.keep(upgrade)) return finish("unavailable", "no_upgrade_context");
+            if (property_bool(model, upgrade, "_maxLevelIsReached")) return finish("rejected", "artifact_max_level");
+            double price = 0;
+            void* resources = artifact_upgrade_price(model, overlay);
+            for (const auto& [type, value] : dictionary_slots(model, resources ? model.get<void*>(resources, "RawValues") : nullptr, 16)) {
+                if (type != kResourceSilver) return finish("rejected", "not_silver");
+                price += *reinterpret_cast<double*>(value);
+            }
+            if (price <= 0) return finish("unavailable", "price_unread");
+            {
+                AccountRead account;
+                if (!account.user) return finish("unavailable", "user_unavailable");
+                const ArtifactPool pool = artifact_pool(model, account.user);
+                void* artifact = artifact_by_id(model, pool, argument);
+                if (!artifact) return finish("rejected", "no_such_artifact");
+                if (!artifact_free(model, pool, artifact)) return finish("rejected", "artifact_worn");
+                if (model.get<int>(artifact, "_level") >= kArtifactMaxLevel) return finish("rejected", "artifact_max_level");
+                const long long silver = account_resource(model, account.user, kResourceSilver);
+                if (silver < 0) return finish("unavailable", "silver_unread");
+                if (static_cast<double>(silver) < price) return finish("rejected", "not_enough_silver");
+            }
+            if (!press_command(model, upgrade, "OnPowerUpClick") && !press_handler(model, upgrade, "OnPowerUpClick"))
+                return finish("unavailable", "no_handler_OnPowerUpClick");
+            diagnostic("ui_pressed artifact_power_up " + std::to_string(argument) + " silver="
+                       + std::to_string(static_cast<long long>(price)));
+            return finish("pressed", "");
+        }
+        case kUiPressArtifactSell: {
+            // Sell, on the piece's Power Up screen: only a junk piece (never upgraded, at most 3 stars and
+            // Rare, worn by no champion, in no preset), the piece asked for.
+            void* overlay = ui_screen(model, roots, kUiArtifactUpgrade);
+            if (!overlay) return finish("rejected", "not_on_artifactUpgrade");
+            if (argument <= 0 || artifact_upgrade_id(model, overlay) != argument) return finish("rejected", "other_artifact");
+            if (artifact_upgrade_busy(model, overlay)) return finish("rejected", "upgrade_running");
+            void* upgrade = model.get<void*>(overlay, "_upgradeContext");
+            if (!upgrade || !roots.keep(upgrade)) return finish("unavailable", "no_upgrade_context");
+            {
+                AccountRead account;
+                if (!account.user) return finish("unavailable", "user_unavailable");
+                const ArtifactPool pool = artifact_pool(model, account.user);
+                void* artifact = artifact_by_id(model, pool, argument);
+                if (!artifact) return finish("rejected", "no_such_artifact");
+                if (!artifact_junk(model, pool, account.user, artifact)) return finish("rejected", "not_junk");
+            }
+            if (!press_command(model, upgrade, "OnSellClick") && !press_handler(model, upgrade, "OnSellClick"))
+                return finish("unavailable", "no_handler_OnSellClick");
+            diagnostic("ui_pressed artifact_sell " + std::to_string(argument));
+            return finish("pressed", "");
+        }
+        case kUiPressConfirmSell: {
+            // Only the question of that sale: the one button bound to the Sell click's own callback
+            // (a cancel button has none; two such buttons: not pressed).
+            void* box = ui_screen(model, roots, kUiMessageBox);
+            if (!box) return finish("rejected", "no_message_box");
+            // 12.00: the shared sale question, only for the artifact asked for (ids[1]).
+            const SaleQuestion sale = sale_question(model, box);
+            if (sale.button) {
+                if (argument <= 0 || sale.artifact != argument) return finish("rejected", "other_artifact");
+                if (!roots.keep(sale.button)) return finish("rejected", "not_a_sale");
+                if (!press_command(model, sale.button, "OnClick")) return finish("unavailable", "no_command_OnClick");
+                diagnostic("ui_pressed confirm_sell " + std::to_string(argument));
+                return finish("pressed", "");
+            }
+            void* button = message_box_button(model, box, "OnSellClick");
+            if (!button || !roots.keep(button)) return finish("rejected", "not_a_sale");
+            int matching = 0;
+            void* entries = model.get<void*>(box, "_buttons");
+            for (void* entry : managed_items(model, entries ? model.get<void*>(entries, "_list") : nullptr, 8))
+                if (button_runs(model, entry, "OnSellClick")) ++matching;
+            if (matching != 1) return finish("rejected", "ambiguous_sale_buttons");
+            if (!press_command(model, button, "OnClick")) return finish("unavailable", "no_command_OnClick");
+            diagnostic("ui_pressed confirm_sell");
+            return finish("pressed", "");
+        }
+        case kUiPressClose:
+            if (argument < 0 || argument >= kUiScreens) return finish("rejected", "bad_request");
+            return press(argument, nullptr, "Close");
+        default:
+            return finish("rejected", "bad_request");
+        }
+    } catch (const std::exception& error) {
+        finish("unavailable", std::string(step) + ": " + error.what());
+    }
+}
+
+void refresh_arena_opponents(const BonusRequest& request) {
+    if (!g_shared_state) return;
+    raid::capture::ScopedManagedRoots roots(capture_root_api());
+    const int mode = request.count >= 1 ? request.hero_ids[0] : 0;
+    std::ostringstream output;
+    output << "{\"schema\":1,\"type\":\"arena_refresh\",\"nonce\":" << request.nonce
+           << ",\"observedAtTick\":" << GetTickCount64() << ",\"mode\":" << mode;
+    auto finish = [&](const char* status, const std::string& reason) {
+        output << ",\"status\":\"" << status << '"';
+        if (!reason.empty()) output << ",\"reason\":\"" << json_escape(reason) << '"';
+        output << '}';
+        publish_shared_json(g_shared_state->team_data, output.str());
+    };
+    if (!roots.ready()) return finish("unavailable", "roots_unavailable");
+    if (mode != kArenaClassic && mode != kArenaTag) return finish("rejected", "bad_request");
+    ManagedRuntime model(GetModuleHandleW(L"GameAssembly.dll"), g_api.domain_get());
+    const char* step = "battle_state";
+    try {
+        if (read_battle_activity(model).active()) return finish("rejected", "in_battle");
+        step = "free";
+        void* command_class = model.klass_anywhere("Client.Model.Gameplay.Battle.Commands",
+                                                   mode == kArenaClassic ? "FreeRefreshArenaOpponentsCmd"
+                                                                         : "FreeRefreshArena3x3OpponentsCmd");
+        {
+            void* user = nullptr;
+            ScopedUserReadGuard guard{user};
+            if (!g_app_model_read_user_method ||
+                !safe_runtime_invoke_nullable_int_none(g_app_model_read_user_method, refresh_app_model_instance(), &user) ||
+                !user)
+                return finish("unavailable", "user_unavailable");
+            void* arena = arena_wrapper(model, user, mode);
+            if (!arena) return finish("unavailable", "arena_unavailable");
+            // The command's own test (static IsFree(wrapper)): the free refresh is due.
+            void* due = model.invoke(model.method(command_class, "IsFree", 1), nullptr, {arena});
+            if (!due || !model.unbox<bool>(due)) return finish("rejected", "not_free");
+        }
+        step = "refresh";
+        void* command = model.allocate(command_class);
+        model.invoke(model.method(command_class, ".ctor", 0), command);
+        {
+            ScopedInternalAction internal;
+            model.call(command, "Execute");
+        }
+        diagnostic("arena_free_refresh mode=" + std::to_string(mode));
+        finish("submitted", "");
+    } catch (const std::exception& error) {
+        finish("unavailable", std::string(step) + ": " + error.what());
+    }
+}
+
 void capture_roster(const BonusRequest& request) {
     if (!g_shared_state) return;
     raid::capture::ScopedManagedRoots roots(capture_root_api());
@@ -7911,6 +12325,7 @@ void capture_result_state(void* self, std::int64_t returned_damage) {
 
 void __fastcall hook_selection_on_enabled(void* self,
                                            const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     g_original_selection_on_enabled(self, method);
     g_selection_user.store(nullptr, std::memory_order_release);
     g_last_chimera_damage.store(0, std::memory_order_release);
@@ -7927,6 +12342,7 @@ void __fastcall hook_selection_on_enabled(void* self,
 
 void __fastcall hook_selection_on_disabled(void* self,
                                             const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     g_original_selection_on_disabled(self, method);
     if (g_selection_context.load(std::memory_order_acquire) == self) {
         if (g_game_window) {
@@ -7947,6 +12363,7 @@ void __fastcall hook_selection_on_disabled(void* self,
 
 void __fastcall hook_selection_refresh(void* self, void* user,
                                        const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     g_original_selection_refresh(self, user, method);
     capture_selection_state(self, "team_selection_refreshed", user);
     if (g_game_window) {
@@ -7957,6 +12374,7 @@ void __fastcall hook_selection_refresh(void* self, void* user,
 
 void __fastcall hook_selection_start_battle_click(void* self,
                                                    const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     AcquireSRWLockExclusive(&g_ui_state_lock);
     g_last_started_selection = g_selection_snapshot;
     ReleaseSRWLockExclusive(&g_ui_state_lock);
@@ -7965,6 +12383,7 @@ void __fastcall hook_selection_start_battle_click(void* self,
 
 void __fastcall hook_hydra_selection_on_enabled(void* self,
                                                  const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     g_original_hydra_selection_on_enabled(self, method);
     g_selection_user.store(nullptr, std::memory_order_release);
     g_last_chimera_damage.store(0, std::memory_order_release);
@@ -7978,8 +12397,93 @@ void __fastcall hook_hydra_selection_on_enabled(void* self,
     }
 }
 
+void __fastcall hook_pve_selection_on_enabled(void* self, const MethodInfo* method) {
+    HookCallScope hook_call_scope;
+    g_original_pve_selection_on_enabled(self, method);
+    note_ui_screen(self);
+    // Only the plain campaign and dungeon dialog: Faction Wars and Champion
+    // Journey derive from it and are not the daily board's.
+    if (!self || (!object_has_class_name(self, "HeroesSelectionPveDialogContext") &&
+                  !object_has_class_name(self, "HeroesSelectionFractionWarsDialogContext"))) return;
+    const std::uintptr_t root = capture_root_new(self);
+    if (!root) return;
+    const std::uintptr_t previous = g_pve_selection_root.exchange(root, std::memory_order_acq_rel);
+    if (previous) capture_root_free(previous);
+    g_pve_selection_generation.fetch_add(1, std::memory_order_acq_rel);
+}
+
+// The tracked screen kind of an object's class (-1: none), cached per class: the
+// shared OnEnabled targets see every context. Game thread only.
+std::atomic<void*> g_ui_screen_class[kUiScreens]{};  // each kind's class once seen
+
+int ui_kind_of(void* self) {
+    void* klass = nullptr;
+    if (!self || !safe_read(self, 0, klass) || !klass) return -1;
+    for (int kind = 0; kind < kUiScreens; ++kind)
+        if (g_ui_screen_class[kind].load(std::memory_order_acquire) == klass) return kind;
+    for (int kind = 0; kind < kUiScreens; ++kind) {
+        if (!object_has_class_name(self, kUiScreenClasses[kind])) continue;
+        void* empty = nullptr;
+        g_ui_screen_class[kind].compare_exchange_strong(empty, klass, std::memory_order_acq_rel);
+        return kind;
+    }
+    return -1;
+}
+
+void note_ui_screen(void* self) {
+    if (!self) return;
+    const int found = ui_kind_of(self);
+    for (int kind = found; kind >= 0; kind = -1) {
+        const std::uintptr_t root = capture_root_new(self);
+        if (!root) return;
+        if (const std::uintptr_t previous = g_ui_roots[kind].exchange(root, std::memory_order_acq_rel))
+            capture_root_free(previous);
+        g_ui_enabled_at[kind].store(GetTickCount64(), std::memory_order_release);
+        return;
+    }
+}
+
+template <int Slot>
+void __fastcall hook_ui_on_enabled(void* self, const MethodInfo* method) {
+    HookCallScope hook_call_scope;
+    g_original_ui_on_enabled[Slot](self, method);
+    note_ui_screen(self);
+}
+
+template <std::size_t... Slots>
+std::array<void*, sizeof...(Slots)> ui_detours(std::index_sequence<Slots...>) {
+    return {reinterpret_cast<void*>(&hook_ui_on_enabled<static_cast<int>(Slots)>)...};
+}
+
+void remember_arena_selection(void* self, int mode) {
+    const std::uintptr_t root = capture_root_new(self);
+    if (!root) return;
+    const std::uintptr_t previous = g_arena_selection_root.exchange(root, std::memory_order_acq_rel);
+    if (previous) capture_root_free(previous);
+    g_arena_selection_mode.store(mode, std::memory_order_release);
+    g_arena_selection_generation.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void __fastcall hook_selection_base_on_enabled(void* self, const MethodInfo* method) {
+    HookCallScope hook_call_scope;
+    g_original_selection_base_on_enabled(self, method);
+    note_ui_screen(self);
+    // Shared by every team selection without an OnEnabled of its own: only Classic Arena's.
+    if (self && object_has_class_name(self, "HeroesSelectionArenaDialogContext"))
+        remember_arena_selection(self, kArenaClassic);
+}
+
+void __fastcall hook_arena3x3_selection_on_enabled(void* self, const MethodInfo* method) {
+    HookCallScope hook_call_scope;
+    g_original_arena3x3_selection_on_enabled(self, method);
+    note_ui_screen(self);
+    if (self && object_has_class_name(self, "HeroesSelectionArena3x3DialogContext"))
+        remember_arena_selection(self, kArenaTag);
+}
+
 void __fastcall hook_hydra_selection_on_disabled(void* self,
                                                   const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     g_original_hydra_selection_on_disabled(self, method);
     if (g_selection_context.load(std::memory_order_acquire) == self) {
         if (g_game_window) {
@@ -8000,6 +12504,7 @@ void __fastcall hook_hydra_selection_on_disabled(void* self,
 
 void __fastcall hook_hydra_selection_refresh(void* self, void* user,
                                               const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     g_original_hydra_selection_refresh(self, user, method);
     capture_selection_state(self, "hydra_team_selection_refreshed", user);
     if (g_game_window) {
@@ -8010,6 +12515,7 @@ void __fastcall hook_hydra_selection_refresh(void* self, void* user,
 
 void __fastcall hook_hydra_selection_start_battle_click(
     void* self, const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     // The selection timer may be up to 500 ms behind a final team edit.
     // Read the same UI state synchronously before retaining the start team.
     capture_selection_state(self, "hydra_team_selection_before_start", nullptr,
@@ -8022,6 +12528,7 @@ void __fastcall hook_hydra_selection_start_battle_click(
 
 template <std::size_t Slot>
 void __fastcall hook_result_ui(void* self, const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     const bool chimera = object_has_class_name(self, "BattleFinishAllianceChimeraDialogContext");
     const bool hydra = object_has_class_name(self, "BattleFinishAllianceHydraDialogContext");
     const bool watched = (chimera && g_result_ui_ready[0].load()) ||
@@ -8044,6 +12551,7 @@ void __fastcall hook_result_ui(void* self, const MethodInfo* method) {
         // preparation or another battle. Preserve its entry identity.
         const auto callback_epoch = result_confirmation_snapshot().ui_epoch;
         g_original_result_ui[Slot](self, method);
+        note_ui_screen(self);  // the result dialogs may share this OnEnabled
         if (watched) {
             AcquireSRWLockExclusive(&g_result_confirmation_lock);
             const bool accepted = g_result_confirmation.open_dialog(
@@ -8057,6 +12565,7 @@ void __fastcall hook_result_ui(void* self, const MethodInfo* method) {
 
 std::int64_t __fastcall hook_result_total_damage(void* self,
                                                  const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     const std::int64_t damage = g_original_result_total_damage(self, method);
     capture_result_state(self, damage);
     return damage;
@@ -8064,6 +12573,7 @@ std::int64_t __fastcall hook_result_total_damage(void* self,
 
 std::int64_t __fastcall hook_hydra_result_total_damage(
     void* self, const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     const std::int64_t damage =
         g_original_hydra_result_total_damage(self, method);
     capture_result_state(self, damage);
@@ -8073,6 +12583,7 @@ std::int64_t __fastcall hook_hydra_result_total_damage(
 void __fastcall hook_hydra_damage_counter_change(
     void* self, std::int64_t value, std::int32_t head_id,
     const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     g_original_hydra_damage_counter_change(self, value, head_id, method);
     // HydraDamageCounter keeps Dictionary<int, long>[headId] at the greatest
     // value observed for that head and displays the sum. Mirror that exact
@@ -8081,6 +12592,7 @@ void __fastcall hook_hydra_damage_counter_change(
 }
 
 void __fastcall hook_on_enabled(void* self, const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     // UI contexts can be reused across battles, so pointer changes alone do
     // not identify a new battle.
     begin_result_battle_generation();
@@ -8104,6 +12616,7 @@ void __fastcall hook_on_enabled(void* self, const MethodInfo* method) {
 }
 
 void __fastcall hook_on_disabled(void* self, const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     refresh_result_battle_completion();
     g_original_on_disabled(self, method);
     if (g_battle_context.load(std::memory_order_acquire) == self) {
@@ -8125,6 +12638,7 @@ void __fastcall hook_on_disabled(void* self, const MethodInfo* method) {
 }
 
 void __fastcall hook_request_command(void* self, const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     g_original_request_command(self, method);
     capture_generator_state("request_command", self);
     g_command_generator.store(self, std::memory_order_release);
@@ -8136,6 +12650,7 @@ void __fastcall hook_request_command(void* self, const MethodInfo* method) {
 
 void __fastcall hook_push_active_skill_data(void* self, void* skill_data_list,
                                              const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     g_original_push_active_skill_data(self, skill_data_list, method);
     g_battle_hud_context.store(self, std::memory_order_release);
     void* mode = g_battle_mode.load(std::memory_order_acquire);
@@ -8180,6 +12695,7 @@ void __fastcall hook_push_active_skill_data(void* self, void* skill_data_list,
 
 void __fastcall hook_battle_hud_pause_click(void* self,
                                              const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     diagnostic("battle_hud_pause_clicked");
     if (g_takeover_state.load(std::memory_order_acquire) == 1 &&
         g_screen_state.load(std::memory_order_acquire) == kScreenBattle) {
@@ -8191,6 +12707,7 @@ void __fastcall hook_battle_hud_pause_click(void* self,
 
 void __fastcall hook_select_skill(void* self, std::int32_t skill_id,
                                   const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     diagnostic("select_skill skill_id=" + std::to_string(skill_id));
     g_original_select_skill(self, skill_id, method);
     capture_generator_state("select_skill_state", self);
@@ -8198,6 +12715,7 @@ void __fastcall hook_select_skill(void* self, std::int32_t skill_id,
 
 void __fastcall hook_select_target(void* self, std::int32_t actor_id,
                                    const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     diagnostic("select_target actor_id=" + std::to_string(actor_id));
     g_original_select_target(self, actor_id, method);
     capture_generator_state("select_target_state", self);
@@ -8205,6 +12723,7 @@ void __fastcall hook_select_target(void* self, std::int32_t actor_id,
 
 void __fastcall hook_mode_select_skill(void* self, void* skill_data,
                                        const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     std::ostringstream message;
     message << "ui_select_skill mode=" << self << " skill_data=" << skill_data;
     diagnostic(message.str());
@@ -8218,6 +12737,7 @@ void __fastcall hook_mode_select_skill(void* self, void* skill_data,
 
 void __fastcall hook_context_select_target(void* self, std::int32_t hero_id,
                                            const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     diagnostic("ui_select_target hero_id=" + std::to_string(hero_id));
     capture_battle_context(self);
     g_original_context_select_target(self, hero_id, method);
@@ -8225,6 +12745,7 @@ void __fastcall hook_context_select_target(void* self, std::int32_t hero_id,
 
 void* __fastcall hook_get_acceptable_targets(void* self, void* skill_data,
                                              const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     g_battle_mode.store(self, std::memory_order_release);
     remember_single_skill_data(skill_data);
     void* result = g_original_get_acceptable_targets(self, skill_data, method);
@@ -8233,17 +12754,17 @@ void* __fastcall hook_get_acceptable_targets(void* self, void* skill_data,
 
     void* actors = nullptr;
     void* bosses = nullptr;
-    safe_read(self, 112, actors);
-    safe_read(self, 128, bosses);
+    safe_read(self, layout(kModeActors), actors);
+    safe_read(self, layout(kModeBosses), bosses);
     diagnostic_dictionary_keys("actor_ui_ids", actors);
     diagnostic_dictionary_keys("boss_ui_ids", bosses);
     std::int32_t skill_type_id = 0;
-    safe_read(skill_data, 32, skill_type_id);
+    safe_read(skill_data, layout(kSkillTypeId), skill_type_id);
     diagnostic_actor_names("actor_name", actors, skill_type_id);
     diagnostic_actor_names("boss_name", bosses, skill_type_id);
     capture_battle_state(self, skill_data, result, actors, bosses);
     void* generator = nullptr;
-    if (safe_read(self, 104, generator) && generator) {
+    if (safe_read(self, layout(kModeGenerator), generator) && generator) {
         capture_decision_state(generator);
     }
     return result;
@@ -8252,6 +12773,7 @@ void* __fastcall hook_get_acceptable_targets(void* self, void* skill_data,
 void __fastcall hook_create_manual_command(void* self, std::int32_t target_id,
                                            std::int32_t skill_id,
                                            const MethodInfo* method) {
+    HookCallScope hook_call_scope;
     diagnostic("create_manual_command target_id=" + std::to_string(target_id) +
                " skill_id=" + std::to_string(skill_id));
     capture_generator_state("create_manual_command_state", self);
@@ -8303,6 +12825,197 @@ bool install_result_ui_hooks(const std::array<MethodLocation, 4>& methods) {
     diagnostic("result_dialog_hooks chimera=" + std::to_string(g_result_ui_ready[0].load()) +
                " hydra=" + std::to_string(g_result_ui_ready[1].load()));
     return g_result_ui_ready[0].load();
+}
+
+MethodLocation find_method_by_name(Il2CppApi& api, Il2CppClass* klass,
+                                   const char* wanted);
+
+// All Raid clients of one Windows user share Vuplex's Chromium cache directory
+// ({persistentDataPath}/Vuplex.WebView/chromium-cache), and Chromium lets only
+// one browser process use a cache directory. Tournaments and Events are web
+// pages, so while one client's browser runs, the other clients' pages time out
+// and the game reports a connection error. The game never stops its browser
+// for good (a warmed-up web view is kept alive), so Vuplex's documented fix for
+// several instances is used instead: a cache directory per instance, set
+// before the browser starts. Before the game creates a web view
+// (WebViewPlugin.WarmUp / WebViewPlugin.Instantiate), the agent sets
+// StandaloneWebView.CachePath to .../Vuplex.WebView/chromium-cache-<userId>.
+// While a browser runs, Vuplex refuses the change ("already running"), which
+// is expected. The game stops and restarts its browser now and then, and the
+// restarted browser falls back to the shared directory unless the path is set
+// again, so it is set before every web view the game creates.
+using StaticVoidMethod = void(__fastcall*)(const MethodInfo*);
+using InstantiateWebViewMethod =
+    void*(__fastcall*)(void*, bool, bool, const MethodInfo*);
+StaticVoidMethod g_original_web_view_warm_up{};
+InstantiateWebViewMethod g_original_web_view_instantiate{};
+const MethodInfo* g_set_web_cache_path_method{};
+const MethodInfo* g_persistent_data_path_method{};
+std::atomic<bool> g_web_cache_path_ready{};
+std::string g_web_cache_root;  // persistentDataPath; game main thread only
+
+bool raw_runtime_invoke_static(const MethodInfo* method, void** parameters,
+                               void** managed_exception) {
+    if (!method || !managed_exception) {
+        return false;
+    }
+    *managed_exception = nullptr;
+    __try {
+        g_api.runtime_invoke(method, nullptr, parameters, managed_exception);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool create_directory_utf8(const std::string& path) {
+    const int length =
+        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    if (length <= 0) {
+        return false;
+    }
+    std::wstring wide(static_cast<std::size_t>(length), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wide.data(), length);
+    return CreateDirectoryW(wide.c_str(), nullptr) ||
+           GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+// Runs on the game's main thread, right before the game creates a web view.
+void apply_account_web_cache_path() {
+    if (!g_web_cache_path_ready.load(std::memory_order_acquire)) {
+        return;
+    }
+    const std::int64_t user_id =
+        capture_account_user_id(refresh_app_model_instance());
+    if (user_id <= 0) {
+        diagnostic("web_cache_path_waiting reason=no_user");
+        return;  // Try again before the next web view.
+    }
+    if (g_web_cache_root.empty()) {
+        void* data_path = nullptr;
+        if (raw_invoke(g_persistent_data_path_method, nullptr, nullptr, &data_path)) {
+            g_web_cache_root = il2cpp_string_utf8(data_path);
+        }
+        if (g_web_cache_root.empty()) {
+            diagnostic("web_cache_path_failed reason=no_data_path");
+            return;
+        }
+    }
+    const std::string folder = g_web_cache_root + "/Vuplex.WebView";
+    const std::string path = folder + "/chromium-cache-" + std::to_string(user_id);
+    if (!create_directory_utf8(folder) || !create_directory_utf8(path)) {
+        diagnostic("web_cache_path_failed reason=create_directory error=" +
+                   std::to_string(GetLastError()));
+        return;
+    }
+    Il2CppString* managed_path = nullptr;
+    if (!raw_new_string(path.c_str(), &managed_path)) {
+        diagnostic("web_cache_path_failed reason=string");
+        return;
+    }
+    void* parameters[1] = {managed_path};
+    void* exception = nullptr;
+    if (!raw_runtime_invoke_static(g_set_web_cache_path_method, parameters,
+                                   &exception)) {
+        diagnostic("web_cache_path_failed reason=native_exception");
+        return;
+    }
+    if (exception) {
+        std::array<char, 1024> message{};
+        std::array<char, 2048> stack{};
+        raw_format_runtime_exception(exception, message.data(),
+                                     static_cast<int>(message.size()),
+                                     stack.data(), static_cast<int>(stack.size()));
+        if (std::strstr(message.data(), "already running")) {
+            return;  // The running browser keeps its directory until it stops.
+        }
+        diagnostic(std::string("web_cache_path_failed message=\"") +
+                   json_escape(message.data()) + "\"");
+        return;
+    }
+    diagnostic("web_cache_path_set path=\"" + json_escape(path) + "\"");
+}
+
+void __fastcall hook_web_view_warm_up(const MethodInfo* method) {
+    HookCallScope hook_call_scope;
+    apply_account_web_cache_path();
+    g_original_web_view_warm_up(method);
+}
+
+void* __fastcall hook_web_view_instantiate(void* root, bool open_links_externally,
+                                           bool drag_within_page,
+                                           const MethodInfo* method) {
+    HookCallScope hook_call_scope;
+    apply_account_web_cache_path();
+    return g_original_web_view_instantiate(root, open_links_externally,
+                                           drag_within_page, method);
+}
+
+bool hook_static_method(const MethodLocation& location, void* replacement,
+                        void** original, const char* name) {
+    void* pointer = native_method_pointer(location);
+    if (!pointer) {
+        diagnostic(std::string("web_cache_path_hook_missing method=") + name);
+        return false;
+    }
+    const MH_STATUS create_status = MH_CreateHook(pointer, replacement, original);
+    const MH_STATUS enable_status =
+        create_status == MH_OK ? MH_EnableHook(pointer) : create_status;
+    if (enable_status != MH_OK) {
+        diagnostic(std::string("web_cache_path_hook_failed method=") + name +
+                   " create=" + std::to_string(create_status) +
+                   " enable=" + std::to_string(enable_status));
+        return false;
+    }
+    return true;
+}
+
+bool install_web_cache_path_hooks(Il2CppApi& api) {
+    const ClassLocation plugin =
+        find_class_in_namespace(api, "Plarium.Plugins.WebView", "WebViewPlugin");
+    const ClassLocation standalone =
+        find_class_in_namespace(api, "Vuplex.WebView", "StandaloneWebView");
+    const ClassLocation application =
+        find_class_in_namespace(api, "UnityEngine", "Application");
+    const MethodLocation warm_up =
+        plugin.klass ? find_method_by_name(api, plugin.klass, "WarmUp")
+                     : MethodLocation{};
+    const MethodLocation instantiate =
+        plugin.klass ? find_method_by_name(api, plugin.klass, "Instantiate")
+                     : MethodLocation{};
+    const MethodLocation set_cache_path =
+        standalone.klass ? find_method_by_name(api, standalone.klass, "SetCachePath")
+                         : MethodLocation{};
+    const MethodLocation data_path =
+        application.klass
+            ? find_method_by_name(api, application.klass, "get_persistentDataPath")
+            : MethodLocation{};
+    if (warm_up.parameter_count != 0 || instantiate.parameter_count != 3 ||
+        !set_cache_path.method || set_cache_path.parameter_count != 1 ||
+        !data_path.method || data_path.parameter_count != 0) {
+        diagnostic(std::string("web_cache_path_unavailable plugin=") +
+                   (plugin.klass ? "1" : "0") + " standalone=" +
+                   (standalone.klass ? "1" : "0") + " warm_up=" +
+                   (warm_up.method ? "1" : "0") + " instantiate=" +
+                   (instantiate.method ? "1" : "0") + " set=" +
+                   (set_cache_path.method ? "1" : "0") + " data_path=" +
+                   (data_path.method ? "1" : "0"));
+        return false;
+    }
+    g_set_web_cache_path_method = set_cache_path.method;
+    g_persistent_data_path_method = data_path.method;
+    // Ready before the hooks go live: a web view may be created at any moment.
+    g_web_cache_path_ready.store(true, std::memory_order_release);
+    const bool warm_up_hooked = hook_static_method(
+        warm_up, reinterpret_cast<void*>(&hook_web_view_warm_up),
+        reinterpret_cast<void**>(&g_original_web_view_warm_up), "WarmUp");
+    const bool instantiate_hooked = hook_static_method(
+        instantiate, reinterpret_cast<void*>(&hook_web_view_instantiate),
+        reinterpret_cast<void**>(&g_original_web_view_instantiate), "Instantiate");
+    diagnostic(std::string("web_cache_path_hooks warm_up=") +
+               (warm_up_hooked ? "1" : "0") + " instantiate=" +
+               (instantiate_hooked ? "1" : "0"));
+    return warm_up_hooked && instantiate_hooked;
 }
 
 bool install_capture_hooks(const MethodLocation& on_enabled,
@@ -8599,6 +13312,112 @@ bool install_hydra_selection_hooks(
     }
     diagnostic("hydra_selection_hooks_installed");
     return true;
+}
+
+// The daily board's battles need the campaign and dungeon team selection the
+// game opens; without this hook they report themselves unavailable.
+bool install_pve_selection_hook(const MethodLocation& on_enabled) {
+    void* target = native_method_pointer(on_enabled);
+    if (!target) {
+        diagnostic("pve_selection_hook_target_missing");
+        return false;
+    }
+    MH_STATUS status = MH_CreateHook(target, reinterpret_cast<void*>(&hook_pve_selection_on_enabled),
+                                     reinterpret_cast<void**>(&g_original_pve_selection_on_enabled));
+    if (status == MH_OK) status = MH_EnableHook(target);
+    if (status != MH_OK) {
+        diagnostic("pve_selection_hook_failed status=" + std::to_string(status));
+        return false;
+    }
+    diagnostic("pve_selection_hook_installed");
+    return true;
+}
+
+// The daily board's arena battles need the two arena team selections the game
+// opens. Classic Arena's dialog has no OnEnabled of its own: the base class's is
+// hooked and filtered by class. Without these hooks arena starts report waiting.
+bool install_arena_selection_hook(const MethodLocation& on_enabled, void* detour, InstanceVoidMethod* original,
+                                  const char* which) {
+    void* target = native_method_pointer(on_enabled);
+    if (!target) {
+        diagnostic(std::string("arena_selection_hook_target_missing which=") + which);
+        return false;
+    }
+    MH_STATUS status = MH_CreateHook(target, detour, reinterpret_cast<void**>(original));
+    if (status == MH_OK) status = MH_EnableHook(target);
+    if (status != MH_OK) {
+        diagnostic(std::string("arena_selection_hook_failed which=") + which + " status=" + std::to_string(status));
+        return false;
+    }
+    diagnostic(std::string("arena_selection_hook_installed which=") + which + " class=" + on_enabled.declaring_class);
+    return true;
+}
+
+// The arena screens' OnEnabled (a class's own or the shared base one). A target
+// one of the agent's earlier hooks already took is covered: those detours note
+// screens too.
+ClassLocation find_class_anywhere(Il2CppApi& api, const char* wanted);
+
+bool install_ui_screen_hooks(Il2CppApi& api) {
+    const auto detours = ui_detours(std::make_index_sequence<kUiScreens>{});
+    std::vector<void*> taken;
+    bool all = true;
+    for (int kind = 0; kind < kUiScreens; ++kind) {
+        const MethodLocation location =
+            find_method_by_name(api, find_class_anywhere(api, kUiScreenClasses[kind]).klass, "OnEnabled");
+        void* target = location.method && location.parameter_count == 0 ? native_method_pointer(location) : nullptr;
+        if (!target) {
+            diagnostic(std::string("ui_screen_hook_target_missing which=") + kUiScreenClasses[kind]);
+            all = false;
+            continue;
+        }
+        if (std::find(taken.begin(), taken.end(), target) != taken.end()) continue;
+        MH_STATUS status = MH_CreateHook(target, detours[kind], reinterpret_cast<void**>(&g_original_ui_on_enabled[kind]));
+        if (status == MH_ERROR_ALREADY_CREATED) {
+            taken.push_back(target);
+            diagnostic(std::string("ui_screen_hook_shared which=") + kUiScreenClasses[kind] + " class=" + location.declaring_class);
+            continue;
+        }
+        if (status == MH_OK) status = MH_EnableHook(target);
+        if (status != MH_OK) {
+            diagnostic(std::string("ui_screen_hook_failed which=") + kUiScreenClasses[kind] + " status=" + std::to_string(status));
+            all = false;
+            continue;
+        }
+        taken.push_back(target);
+        diagnostic(std::string("ui_screen_hook_installed which=") + kUiScreenClasses[kind] + " class=" + location.declaring_class);
+    }
+    return all;
+}
+
+// The game-thread half of RaidChimeraAgentUnload, run from the agent's window
+// procedure: afterwards nothing in the game calls into the agent. Runs only as
+// the outermost agent window procedure frame, and only when the agent's window
+// procedure is still the window's current one (restoring it under another
+// subclass would leave that subclass calling freed code).
+//   1 done, 2 busy (nested frame, try again), 3 another subclass above the agent,
+//   4 hooks could not be disabled, 5 window procedure not restored
+LRESULT unload_on_game_thread(HWND window) {
+    if (g_window_proc_depth.load(std::memory_order_acquire) != 1) return 2;
+    if (GetWindowLongPtrW(window, GWLP_WNDPROC) != reinterpret_cast<LONG_PTR>(&agent_window_proc)) return 3;
+    if (g_hooks_installed.exchange(false, std::memory_order_acq_rel)) {
+        const MH_STATUS status = MH_DisableHook(MH_ALL_HOOKS);
+        diagnostic("agent_unload_hooks_disabled status=" + std::to_string(status));
+        if (status != MH_OK && status != MH_ERROR_DISABLED) {
+            g_hooks_installed.store(true, std::memory_order_release);
+            return 4;
+        }
+    }
+    set_agent_state(kAgentStateShuttingDown);
+    end_takeover(0, "agent_unloading");
+    g_web_cache_path_ready.store(false, std::memory_order_release);
+    if (!remove_window_dispatch()) return 5;
+    if (const std::uintptr_t root = g_pve_selection_root.exchange(0, std::memory_order_acq_rel)) capture_root_free(root);
+    if (const std::uintptr_t root = g_arena_selection_root.exchange(0, std::memory_order_acq_rel)) capture_root_free(root);
+    for (auto& screen : g_ui_roots)
+        if (const std::uintptr_t root = screen.exchange(0, std::memory_order_acq_rel)) capture_root_free(root);
+    diagnostic("agent_unload_game_thread_done");
+    return 1;
 }
 
 bool is_raid_process() {
@@ -9492,6 +14311,21 @@ DWORD WINAPI probe_thread(void*) {
     const ClassLocation command_generator = find_class_anywhere(api, "ClientCommandGenerator");
     const ClassLocation client_battle_mode = find_class_anywhere(api, "ClientBattleMode");
     const ClassLocation live_battle_mode = find_class_anywhere(api, "ClientLiveBattleMode");
+    {
+        const ClassLocation skill_data_class =
+            find_class_in_namespace(api, "Client.ViewModel.Contextes.BattleHUD", "SkillData");
+        const ClassLocation auto_battle_checkbox = find_class_anywhere(api, "AutoBattleCheckboxContext");
+        const std::pair<const char*, Il2CppClass*> layout_classes[] = {
+            {"ClientBattleMode", client_battle_mode.klass},
+            {"ClientCommandGenerator", command_generator.klass},
+            {"SkillData", skill_data_class.klass},
+            {"ClientBattleViewContext", battle_context.klass},
+            {"AutoBattleCheckboxContext", auto_battle_checkbox.klass},
+        };
+        resolve_layout(layout_classes, sizeof(layout_classes) / sizeof(layout_classes[0]));
+        diagnostic("layout " + layout_json());
+        publish_lifecycle("layout_checked");  // the controller reads the layout from the lifecycle state
+    }
     const ClassLocation challenge_context = find_class_anywhere(api, "ChimeraChallengeContext");
     const ClassLocation static_alliance_data =
         find_class_anywhere(api, "StaticAllianceData");
@@ -9942,10 +14776,29 @@ DWORD WINAPI probe_thread(void*) {
             hydra_selection_on_enabled, hydra_selection_on_disabled,
             hydra_selection_refresh, hydra_selection_start_battle_click,
             hydra_finish_total_damage, hydra_damage_counter_change);
+    const bool pve_selection_hook_installed = hooks_installed &&
+        install_pve_selection_hook(find_method_by_name(
+            api, find_class_anywhere(api, "HeroesSelectionPveDialogContext").klass, "OnEnabled"));
+    const bool arena_selection_hooks_installed = hooks_installed &&
+        install_arena_selection_hook(
+            find_method_by_name(api, find_class_anywhere(api, "HeroesSelectionArenaDialogContext").klass, "OnEnabled"),
+            reinterpret_cast<void*>(&hook_selection_base_on_enabled), &g_original_selection_base_on_enabled,
+            "classic") &&
+        install_arena_selection_hook(
+            find_method_by_name(api, find_class_anywhere(api, "HeroesSelectionArena3x3DialogContext").klass, "OnEnabled"),
+            reinterpret_cast<void*>(&hook_arena3x3_selection_on_enabled), &g_original_arena3x3_selection_on_enabled,
+            "tag");
     if (hooks_installed) install_result_ui_hooks({battle_finish_on_enabled,
         find_method_by_name(api, battle_finish_alliance_chimera.klass, "OnDisabled"),
         find_method_by_name(api, battle_finish_alliance_hydra.klass, "OnEnabled"),
         find_method_by_name(api, battle_finish_alliance_hydra.klass, "OnDisabled")});
+    const bool web_cache_path_installed =
+        hooks_installed && install_web_cache_path_hooks(api);
+    // Last of all: the screen tracking hooks shared OnEnabled targets (the result
+    // dialogs' base one among them). Taken first, they kept the Hydra and Chimera
+    // result hooks from installing (2026-12-09); installed last, they leave every
+    // target another hook needs to it and only share it (those detours note screens).
+    const bool ui_screen_hooks_installed = hooks_installed && install_ui_screen_hooks(api);
     g_get_area_type = reinterpret_cast<InstanceIntGetter>(native_method_pointer(area_type));
     g_get_region_type =
         reinterpret_cast<InstanceIntGetter>(native_method_pointer(region_type));
@@ -9965,6 +14818,9 @@ DWORD WINAPI probe_thread(void*) {
     append_bool(output, "createCmdManually", create_manual_command.method);
     append_bool(output, "waitingForManualCommand", waiting_for_manual.method);
     append_bool(output, "captureHooksInstalled", hooks_installed);
+    append_bool(output, "pveSelectionHookInstalled", pve_selection_hook_installed);
+    append_bool(output, "arenaSelectionHooksInstalled", arena_selection_hooks_installed);
+    append_bool(output, "uiScreenHooksInstalled", ui_screen_hooks_installed);
     append_bool(output, "hydraSelectionHooksInstalled",
                 hydra_selection_hooks_installed);
     append_bool(output, "hydraDamageCounterHookInstalled",
@@ -9977,6 +14833,8 @@ DWORD WINAPI probe_thread(void*) {
     append_bool(output, "chimeraResultRegroupButton",
                 g_chimera_result_restart_pressed_method != nullptr);
     append_bool(output, "windowDispatcherInstalled", window_dispatch_installed);
+    append_bool(output, "webViewCachePerAccount", web_cache_path_installed);
+    output << "\"layout\":" << layout_json() << ',';
     output << "\"resolvedClasses\":{";
     append_class_location(output, "BattleProcessor", battle_processor);
     append_class_location(output, "ClientBattleViewContext", battle_context);
@@ -10428,6 +15286,8 @@ DWORD WINAPI probe_thread(void*) {
 
 }  // namespace
 
+void release_agent_globals();
+
 extern "C" __declspec(dllexport) DWORD WINAPI
 RaidChimeraAgentQueueCommand(LPVOID parameter) {
     if (!is_raid_process() || !parameter ||
@@ -10629,10 +15489,10 @@ RaidChimeraAgentSeedBattleContext(LPVOID parameter) {
     void* processor = nullptr;
     void* generator = nullptr;
     if (!object_has_class_name(parameter, "ClientBattleViewContext") ||
-        !safe_read(parameter, 176, mode) || !mode ||
+        !safe_read(parameter, layout(kContextMode), mode) || !mode ||
         !object_derives_from(mode, "ClientBattleMode") ||
-        !safe_read(mode, 16, processor) || !processor ||
-        !safe_read(mode, 104, generator) || !generator) {
+        !safe_read(mode, layout(kModeProcessor), processor) || !processor ||
+        !safe_read(mode, layout(kModeGenerator), generator) || !generator) {
         return 2;
     }
     capture_battle_context(parameter);
@@ -10692,18 +15552,55 @@ RaidChimeraAgentSeedSelectionContext(LPVOID parameter) {
     return selection.valid ? 1 : 5;
 }
 
+// Unloads the agent from a running game so a newer one can be loaded without a
+// restart. Called on a thread of its own by the tool, which frees the DLL only
+// after this returns 1. The game thread removes the hooks, timers and window
+// procedure (unload_on_game_thread); this thread then waits until no detour is
+// still running anywhere before MinHook frees its trampolines.
+//   1 unloaded, 2 game thread busy (try again), 3 another window subclass above
+//   the agent's, 4 hooks not disabled, 5 window procedure not restored, 6 agent
+//   not running normally, 7 game thread did not answer, 8 detours still running
+//   (the DLL must stay loaded)
+extern "C" __declspec(dllexport) DWORD WINAPI RaidChimeraAgentUnload(LPVOID) {
+    if (!is_raid_process()) return 6;
+    HWND window = g_game_window;
+    if (!g_window_dispatch_installed.load(std::memory_order_acquire) || !window || !g_command_message) return 6;
+    DWORD_PTR answer = 0;
+    if (!SendMessageTimeoutW(window, g_command_message, kUnloadWparam, 0, SMTO_NORMAL | SMTO_ABORTIFHUNG, 10000,
+                             &answer))
+        return 7;
+    if (answer != 1) return static_cast<DWORD>(answer);
+    const ULONGLONG deadline = GetTickCount64() + 5000;
+    while (g_hook_calls.load(std::memory_order_acquire) > 0 && GetTickCount64() < deadline) Sleep(10);
+    if (g_hook_calls.load(std::memory_order_acquire) > 0) {
+        diagnostic("agent_unload_detours_busy count=" + std::to_string(g_hook_calls.load()));
+        return 8;
+    }
+    Sleep(100);  // the last detours' epilogues
+    diagnostic("agent_unload_uninitialize status=" + std::to_string(MH_Uninitialize()));
+    release_agent_globals();
+    return 1;
+}
+
 extern "C" __declspec(dllexport) DWORD WINAPI RaidChimeraAgentShutdown(LPVOID) {
     set_agent_state(kAgentStateShuttingDown);
     end_takeover(0, "agent_shutting_down");
     if (!remove_window_dispatch()) {
         return 0;
     }
+    g_web_cache_path_ready.store(false, std::memory_order_release);
     if (g_hooks_installed.exchange(false, std::memory_order_acq_rel)) {
         const MH_STATUS disable_status = MH_DisableHook(MH_ALL_HOOKS);
         const MH_STATUS uninitialize_status = MH_Uninitialize();
         diagnostic("capture_hooks_removed disable=" + std::to_string(disable_status) +
                    " uninitialize=" + std::to_string(uninitialize_status));
     }
+    release_agent_globals();
+    return 1;
+}
+
+// What the agent holds besides hooks and its window procedure: cleared before its DLL is freed.
+void release_agent_globals() {
     g_battle_context.store(nullptr, std::memory_order_release);
     g_command_generator.store(nullptr, std::memory_order_release);
     g_battle_processor.store(nullptr, std::memory_order_release);
@@ -10729,6 +15626,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI RaidChimeraAgentShutdown(LPVOID) {
     g_cancel_hydra_method = nullptr;
     g_chimera_result_restart_pressed_method = nullptr;
     g_hydra_result_restart_pressed_method = nullptr;
+    g_set_web_cache_path_method = nullptr;
+    g_persistent_data_path_method = nullptr;
     g_selection_hero_method = nullptr;
     g_get_area_type = nullptr;
     g_get_region_type = nullptr;
@@ -10758,7 +15657,6 @@ extern "C" __declspec(dllexport) DWORD WINAPI RaidChimeraAgentShutdown(LPVOID) {
         CloseHandle(g_shared_state_mapping);
         g_shared_state_mapping = nullptr;
     }
-    return 1;
 }
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {

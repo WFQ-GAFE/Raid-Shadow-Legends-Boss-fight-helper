@@ -10,10 +10,12 @@
 """
 from __future__ import annotations
 
+import functools
 import gzip
 import json
+import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import chimera_controller as controller
 from strategy_storage import atomic_write_bytes
@@ -76,8 +78,87 @@ def stuck_report(strategy: dict[str, Any], state: dict[str, Any], reason: str,
             "detail": detail, "snapshot": battle_snapshot(state), **extra}
 
 
+# The engine normally runs without the copies of the battle state it attaches to every
+# result (src/offline_runtime/result_snapshots.hpp). Engine code that read one would meet
+# a null reference and fail the battle: such a battle is repeated once with the engine
+# left as it is.
+KEEP_RESULT_SNAPSHOTS = "RSL_RESULT_SNAPSHOTS"
+ENGINE_FAILURES = ("isolated_engine_failed", "probe_report_missing", "lookahead_channel_failed")
+
+
+def engine_creation_flags(background: bool) -> int:
+    """No console window; a background battle (a strategy simulation, not the live opening
+    forecast) below normal priority, which the engine's worker process inherits."""
+    import subprocess
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return flags | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0) if background else flags
+
+
+def engine_environment(keep_result_snapshots: bool) -> dict[str, str] | None:
+    """The engine process's environment: inherited, or with the result snapshots kept."""
+    return {**os.environ, KEEP_RESULT_SNAPSHOTS: "1"} if keep_result_snapshots else None
+
+
+def repeats_engine_failure(run: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """For a battle runner with a keep_result_snapshots keyword: after an engine failure it
+    runs once more with the snapshots kept (cold, not on a prestarted engine)."""
+    @functools.wraps(run)
+    def runner(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        result = run(*args, **kwargs)
+        reason = str(result.get("reason") or "")
+        if (not reason.startswith(ENGINE_FAILURES) or kwargs.get("keep_result_snapshots")
+                or os.environ.get(KEEP_RESULT_SNAPSHOTS) == "1"):
+            return result
+        again = {**kwargs, "keep_result_snapshots": True}
+        if "engine" in again:
+            again["engine"] = None
+        repeated = run(*args, **again)
+        repeated["repeatedAfter"] = reason
+        return repeated
+    return runner
+
+
 def _number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+# The live damage counter against the simulated damage at the same decision. On real
+# battles they agree to about six digits; now and then (about 1 decision in 250) the live
+# counter has not caught up with the action before the decision. It is never ahead.
+DAMAGE_PARITY_RATIO = 2e-4
+DAMAGE_PARITY_MINIMUM = 50.0
+# A regroup for the damage goal alone waits for a live turn whose damage agrees; after
+# this many live turns without one the forecast is not used.
+DAMAGE_CHECK_WINDOWS = 12
+
+
+def damage_parity(live: Any, simulated: Any, simulated_before: Any) -> str | None:
+    """"equal"; "behind" when the live counter is between the previous decision's simulated
+    damage and this one's; "differs"; None when a value is missing."""
+    if not _number(live) or not _number(simulated):
+        return None
+    margin = max(DAMAGE_PARITY_MINIMUM, DAMAGE_PARITY_RATIO * max(abs(live), abs(simulated)))
+    if abs(live - simulated) <= margin:
+        return "equal"
+    floor = simulated_before if _number(simulated_before) else 0.0
+    return "behind" if floor - margin <= live < simulated else "differs"
+
+
+def decision_damage_parity(decisions: list[dict[str, Any]], turn: Any, live: Any) -> str | None:
+    """damage_parity of a live turn against the simulated decisions (None when not comparable)."""
+    index = next((position for position, item in enumerate(decisions) if item.get("turn") == turn), None)
+    if index is None:
+        return None
+    before = decisions[index - 1].get("damage") if index else 0.0
+    return damage_parity(live, decisions[index].get("damage"), before)
+
+
+def damage_checked(decisions: list[dict[str, Any]], windows: dict[int, dict[str, Any]]) -> bool:
+    """Whether some live turn showed damage and agreed with the simulation."""
+    return any(_number(window.get("damage")) and window["damage"] > 0
+               and decision_damage_parity(decisions, window.get("turn"), window["damage"]) == "equal"
+               for window in windows.values())
 
 
 # What is left of an absorbing buff (engine policy state, 1.1.3): the value now and

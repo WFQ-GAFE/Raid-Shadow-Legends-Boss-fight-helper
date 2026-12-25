@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -11,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from agent_ipc import AgentIpc, reload_block_reason
+from agent_ipc import reload_block_reason
 from boss_modes import STRATEGY_STORE, strategy_template as boss_strategy_template
 from chimera_catalog_cache import load_hero_catalog, save_hero_catalog
 from chimera_controller import latest_account_state
@@ -270,63 +271,15 @@ def identify_account(pid: int) -> dict[str, Any] | None:
         )
     check_payload = json.loads(check.stdout)
     if check_payload.get("agentLoaded"):
-        reload_reason = reload_block_reason(check_payload.get("agentStatus"))
-        if reload_reason:
-            raise RuntimeError(
-                ui_text("runtime.staleAgent")
-            )
-        if not check_payload.get("agentCompatible") or not check_payload.get("agentReady"):
-            lifecycle: dict[str, Any] = {}
-            try:
-                with AgentIpc(pid) as ipc:
-                    lifecycle = ipc.lifecycle() or {}
-            except (FileNotFoundError, ValueError, OSError):
-                pass
-            screen = lifecycle.get("screen")
-            if screen == "result":
-                raise RuntimeError(ui_text("runtime.onResultScreen"))
-            section = lifecycle.get(
-                "selection" if screen == "team_selection" else "battle"
-            )
-            context = section.get("context") if isinstance(section, dict) else None
-            reloaded = subprocess.run(
-                [*common, "--reload"],
-                cwd=PROJECT_ROOT,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=120,
-                creationflags=creation_flags,
-            )
-            reload_payload = json.loads(reloaded.stdout) if reloaded.stdout.strip() else {}
-            if reloaded.returncode or reload_payload.get("ok") is not True:
-                raise RuntimeError(
-                    str(reload_payload.get("reason") or reloaded.stderr.strip() or ui_text("runtime.readerUpdateFailed"))
-                )
-            cache_probe_hero_catalog(reload_payload)
-            if isinstance(context, int) and context > 0 and screen in {"team_selection", "battle"}:
-                seed_option = (
-                    "--seed-selection-context"
-                    if screen == "team_selection"
-                    else "--seed-battle-context"
-                )
-                seeded = subprocess.run(
-                    [*common, seed_option, "--context", str(context)],
-                    cwd=PROJECT_ROOT,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=20,
-                    creationflags=creation_flags,
-                )
-                seed_payload = json.loads(seeded.stdout) if seeded.stdout.strip() else {}
-                if seeded.returncode or seed_payload.get("ok") is not True:
-                    raise RuntimeError(
-                        str(seed_payload.get("reason") or seeded.stderr.strip() or ui_text("runtime.preparationRestoreFailed"))
-                    )
-            state = usable_account_state(pid, latest_account_state(pid))
+        status = check_payload.get("agentStatus")
+        if reload_block_reason(status) or not check_payload.get("agentCompatible"):
+            raise RuntimeError(ui_text("runtime.staleAgent"))
+        if not check_payload.get("agentReady"):
+            if status.get("readyState") == 2 and not status.get("hooksReady"):
+                raise RuntimeError(ui_text("runtime.incomplete"))
+            # A second observer may see a freshly loaded module during initialization.
+            # It must never try to unload that module, even if it has an unload export.
+            raise RuntimeError(ui_text("runtime.initializing"))
         return state or wait_for_account_state(pid, timeout=3.0)
 
     loaded = subprocess.run(
@@ -340,6 +293,13 @@ def identify_account(pid: int) -> dict[str, Any] | None:
         creationflags=creation_flags,
     )
     if loaded.returncode:
+        try:
+            failure = json.loads(loaded.stdout)
+        except (ValueError, TypeError):
+            failure = None
+        if isinstance(failure, dict) and failure.get("reason") == "component_incomplete":
+            logging.getLogger("raid.desktop.lifecycle").info("account_components pid=%s checks=%s", pid, failure.get("checks"))
+            raise RuntimeError(ui_text("runtime.incomplete"))
         raise RuntimeError(
             subprocess_failure(loaded, ui_text("runtime.accountNameFailed", pid=pid))
         )

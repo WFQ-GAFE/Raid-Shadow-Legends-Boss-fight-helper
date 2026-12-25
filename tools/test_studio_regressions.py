@@ -13,7 +13,7 @@ import controller_manager as manager_module
 from agent_ipc import AGENT_BUILD_ID, AgentIpc, DecisionJsonSlot
 from boss_modes import default_store, normalize_hydra_head, strategy_template
 from catalog_stream import static_entity
-from controller_manager import ControllerManager
+from controller_manager import ControllerHub, ControllerManager
 from controller_pause import ControllerPauseEvent
 from hydra_state import hydra_head_is_devouring, hydra_devouring_head_ids
 from strategy_storage import StrategyStoreError, atomic_write_json, read_object, recover_strategy_store, storage_health, write_strategy_store
@@ -214,7 +214,7 @@ def test_decision_explanation_preserves_rule_precedence() -> None:
 def test_export_recovery_validates_before_touching_original() -> None:
     service = object.__new__(web.ChimeraService)
     service.lock = threading.RLock()
-    service.controller = ControllerManager()
+    service.controller = ControllerHub()
     with TemporaryDirectory() as temporary, patch.object(web, "STRATEGY_STORE", Path(temporary) / "strategies.json"):
         path = web.STRATEGY_STORE
         path.write_bytes(b"broken original")
@@ -228,14 +228,14 @@ def test_export_recovery_validates_before_touching_original() -> None:
             else:
                 raise AssertionError("Invalid recovery must fail")
             assert path.read_bytes() == b"broken original"
-        service.controller.preparing = True
+        service.controller.manager(4321).preparing = True  # any account's takeover blocks recovery
         try:
             service.recover_strategies(document, "hydra")
         except ValueError:
             pass
         else:
             raise AssertionError("Recovery must not change a running strategy")
-        service.controller.preparing = False
+        service.controller.manager(4321).preparing = False
         document["strategy"]["name"] = "Restored export"
         service.recover_strategies(document, "hydra")
         assert service.strategy_bundle("hydra")["config"]["name"] == "Restored export"
