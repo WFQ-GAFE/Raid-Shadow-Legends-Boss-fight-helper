@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import daily_modes
+import daily_tower
 import daily_rules
 import daily_ui
 import random
@@ -201,6 +202,7 @@ def battle_quests(board: dict[str, Any]) -> list[dict[str, Any]]:
     rows = [row for key in ("daily", "advanced") for row in board.get(key) or []
             if row.get("plan") == "battle" and row.get("status") == "open"
             and row.get("prototypeId") not in daily_modes.SUPPORTED
+            and row.get("prototypeId") != daily_tower.SILVER_KEYS
             and isinstance(row.get("required"), int) and row["required"] > 0]
     return sorted(rows, key=lambda row: ORDER.index(row["prototypeId"]) if row["prototypeId"] in ORDER else len(ORDER))
 
@@ -293,10 +295,11 @@ class DailyBattles:
                     outcome = self.play(step, stage)
                 except BattleStop as stop:
                     reason = str(stop)
-                    if reason not in QUEST_ONLY:
+                    if reason not in QUEST_ONLY and not reason.startswith("not_on_"):
                         stop_reason = reason
                     outcome = {**step, "status": "failed", "reason": reason, "done": step.get("done", 0)}
-                    self.log(f"daily_battle_refused quest={quest['prototypeId']} reason={reason}")
+                    self.log(f"daily_battle_refused quest={quest['prototypeId']} stage={stage['id']} "
+                             f"done={outcome['done']}/{step['required']} reason={reason}")
                 # A crypt out of keys: the quest goes on in another open crypt, if one pays.
                 if outcome.get("reason") != "no_keys" or quest["prototypeId"] not in FW_QUESTS or self.stopped():
                     break
@@ -387,6 +390,7 @@ class DailyBattles:
             reached = self.wait(step, done)
             gained = reached - done
             done = reached
+            step["done"] = done
             if key:
                 self.keys_after_battle(stage, times, gained)
             self.log(f"daily_battle_result quest={prototype} stage={stage_id} done={done}/{required} gained={gained}")
@@ -524,6 +528,7 @@ class DailyBattles:
             elif seen_battle or done > first:  # over (a short battle may end between two reads)
                 seen_battle = True
                 ended_at = now if ended_at is None else ended_at
+            step["done"] = done
             self.report({**step, "status": "running", "done": done})
             # Over, and its progress arrived (or had time to).
             if ended_at is not None and (done > first or now - ended_at >= self.settle):

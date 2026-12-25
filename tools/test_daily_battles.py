@@ -464,3 +464,16 @@ def test_a_battle_the_background_panel_replaced_waits_for_the_run_and_says_so() 
     assert nav.closed == ["backgroundStatus"]
     assert game.now < 10
     assert any(line.startswith("daily_battle_background_busy") for line in log)
+
+def test_lost_menu_keeps_two_of_three_and_does_not_block_other_quests():
+    rows = [row(1, CLEAR_SCENARIO, 0, 3), row(2, DEFEAT_DUNGEON_BOSS, 0, 1)]
+    game = Game(rows, credit={21614: 2})
+    battles = runner(game)
+    start = battles.start
+    def third(stage, *args):
+        if stage == 1203 and game.rows[1]["done"] == 2:
+            raise daily_battles.BattleStop("not_on_battleMenu")
+        return start(stage, *args)
+    battles.start = third
+    results = battles.run(board(rows))
+    assert [(r["status"], r["done"]) for r in results] == [("failed", 2), ("done", 1)]

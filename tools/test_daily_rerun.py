@@ -157,3 +157,12 @@ if __name__ == "__main__":
         if name.startswith("test_") and callable(test):
             test()
     print("ok")
+
+def test_retry_phases_isolate_maps_tower_and_market():
+    outcomes = [{"step": "battle", "prototypeId": 5368000, "status": "failed", "reason": "bad_item"},
+                {"step": "battle", "prototypeId": 5368001, "status": "done"},
+                {"step": "tower", "status": "done"},
+                {"step": "towerClimb", "status": "skipped", "reason": "boss_defeat"},
+                {"step": "battle", "prototypeId": 5369004, "status": "failed", "reason": "not_on_battleMenu"},
+                {"step": "resource", "status": "failed", "reason": "not_a_silver_purchase"}]
+    assert daily_rerun.retry_phases(outcomes) == {"city", "battles", "resources"}

@@ -18,13 +18,16 @@ def test_resume_identity_deadline_and_loss_limits():
         original.done.add("classic")
         original.losses["city"][(1, 3)] = 2
         original.losses["climb"][7] = 1
+        original.boss_attempts[7012070] = 1
         original.save()
         assert not Progress(path, 2).load()
         loaded = Progress(path, 1)
         assert loaded.load()
         loaded.align({**BOARD, "daily": [{**BOARD["daily"][0], "done": 7}]})
+        assert loaded.boss_attempts == {7012070: 1}
         assert loaded.done == {"classic"} and loaded.losses == original.losses
         loaded.align({**BOARD, "deadlineTicks": 13})
+        assert not loaded.boss_attempts
         assert not loaded.done and not loaded.losses["city"]
         loaded.finish()
         assert not path.exists()
@@ -76,3 +79,22 @@ def test_interrupted_forest_resumes_before_resources_without_repeating_earlier_s
         assert calls == [web.daily_modes.CURSED_CITY, web.daily_modes.GRIM_FOREST, web.daily_modes.GRIM_FOREST]
         assert arena.call_count == 2 and resources.call_count == fortress.call_count == climb.call_count == 1
         assert not path.exists() and not second["error"]
+
+def test_old_checkpoint_reopens_failed_phases_and_saved_boss_only():
+    import json
+    with TemporaryDirectory() as folder:
+        path = Path(folder) / "resume.json"
+        p = Progress(path, 1)
+        p.align(BOARD)
+        p.done.update(("first", "climb", "city", "forest", "resources", "classic"))
+        p.steps.extend([{"step": "towerClimb", "status": "done", "reason": "boss_floor_first"},
+                        {"step": "battle", "status": "failed", "prototypeId": 5368000, "reason": "bad_item"},
+                        {"step": "resource", "status": "failed", "reason": "not_silver"},
+                        {"step": "battle", "prototypeId": 5362005, "status": "skipped"}])
+        p.save()
+        data = json.loads(path.read_bytes())
+        del data["bossAttempts"]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        resumed = Progress(path, 1)
+        assert resumed.load() and resumed.done == {"first", "forest", "classic"}
+        assert len(resumed.steps) == 3

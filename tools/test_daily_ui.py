@@ -541,3 +541,19 @@ def test_a_battle_waiting_for_the_player_gets_its_auto_button_pressed_once() -> 
     game.turn_at = 0.0
     box_nav(game, log).state()
     assert game.pressed == []
+
+def test_a_stale_battle_menu_is_read_again_before_navigating():
+    screens = Screens([{"name": "village"}])
+    nav = navigator(screens)
+    original = nav.ask
+    refused = []
+    def ask(kind, ids, timeout):
+        if kind == REQUEST_UI_PRESS and ids[0] == MENU_DUNGEONS and not refused:
+            refused.append(True)
+            screens.stack.pop()
+            return {"status": "rejected", "reason": "not_on_battleMenu"}
+        return original(kind, ids, timeout)
+    nav.ask = ask
+    nav.to_stage({"id": 2062002, "region": 206, "difficulty": 2}, region_of=REGIONS)
+    assert refused and screens.top()["name"] == "pveSelection"
+    assert buttons(screens).count((STAGE, 2062002)) == 1

@@ -29,6 +29,7 @@ FINAL = {
     "lost_battles", "not_finished", "no_progress", "too_many_runs", "too_many_steps", "climb_failures",
     "no_keys", "no_fortress_keys", "no_gold_keys", "no_silver_keys", "odd_key_kept",
     "locked_today", "stage_not_passed", "no_team", "too_few_heroes", "storage_full", "roster_full",
+    "boss_result_unknown", "boss_attempted", "boss_no_team", "boss_defeat",
     "gem_option_on", "auto_climb_on", "auto_battle_off", "boss_floor_first", "no_boss_floor",
 }
 
@@ -77,10 +78,28 @@ class Stop(Protocol):
     def wait(self, timeout: float | None = None) -> bool: ...
 
 
+def retry_phases(results: list[dict[str, Any]]) -> set[str]:
+    """Reopen just the affected phases. Unreached phases are already pending."""
+    phases = set()
+    for step in open_quests(results):
+        kind = step.get("step")
+        if kind == "battle":
+            phase = {5368000: "city", 5368001: "forest"}.get(step.get("prototypeId"), "battles")
+        elif kind == "arena":
+            phase = step.get("mode")
+        else:
+            phase = {"resource": "resources", "tower": "silver", "towerClimb": "climb",
+                     "crypts": "crypts", "ironTwins": "fortress", "claim": "first"}.get(kind)
+        if phase:
+            phases.add(phase)
+    return phases
+
+
 def run(one_pass: Callable[[], list[dict[str, Any]]], rule: Callable[[], dict[str, Any]], stop: Stop,
         put: Callable[[dict[str, Any]], None], log: Callable[[str], None],
         on_error: Callable[[str | None], None] = lambda error: None,
-        now: Callable[[], float] = time.time, initial_round: int = 0) -> int:
+        now: Callable[[], float] = time.time, initial_round: int = 0,
+        prepare_retry: Callable[[list], None] = lambda results: None) -> int:
     """Passes until nothing cut short is left, the rule's passes are used, or the player stops (the
     Stop button also ends a wait). The run's list gets one "rerun" line: waiting (why, until when),
     running, and how the passes after the first ended. Returns the passes after the first one."""
@@ -109,6 +128,7 @@ def run(one_pass: Callable[[], list[dict[str, Any]]], rule: Callable[[], dict[st
                 put({"step": "rerun", "status": "failed" if left else "done", "round": passes_after,
                      "rounds": rounds, **({"reason": "rounds_used"} if left else {})})
             return passes_after
+        prepare_retry(results)
         why, seconds = following
         passes_after += 1
         at = time.strftime("%H:%M", time.localtime(now() + seconds))

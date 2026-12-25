@@ -864,3 +864,23 @@ def test_the_sale_question_is_known_through_the_shared_question_box() -> None:
     sale = sale[:sale.index("\n}\n")]
     assert '"SellConfirmationCallback"' in sale and '"CS$<>8__locals1"' in sale and "matching == 1" in sale
     assert "sale.artifact != argument" in confirm and confirm.index("sale_question(") < confirm.index("OnClick")
+
+def test_market_price_is_rechecked_before_buy_or_fallback():
+    class DelayedPrice(Village):
+        reads = 0
+        def ask(self, kind, ids, timeout):
+            result = super().ask(kind, ids, timeout)
+            if "heroInfo" in result:
+                self.reads += 1
+                if self.reads <= self.delay:
+                    result["heroInfo"].update(silver=0, gems=5)
+            return result
+    for delay, expected in [(2, MARKET_HERO_BUY), (100, PRIZE_BUY)]:
+        game = DelayedPrice([quest(1, MARKET, 0, 1)], items=[dict(id=2, type=4, silver=39000),
+                                                             dict(id=7, type=1, silver=41000)])
+        game.delay = delay
+        log = []
+        result = run(game, {"resources": {"market": {"mysteryFirst": False}}}, log=log)
+        assert result[0]["status"] == "done"
+        assert [a for a, _, _ in game.presses if a in (MARKET_HERO_BUY, PRIZE_BUY)] == [expected]
+        assert any("expected=39000 silver=0 gems=5" in line for line in log)

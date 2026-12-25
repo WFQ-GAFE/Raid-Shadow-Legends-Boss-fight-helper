@@ -801,16 +801,16 @@ def test_the_difficulties_follow_the_rule_and_a_finished_one_is_passed() -> None
     assert [(s["status"], s.get("reason")) for s in steps] == [("skipped", "tower_done")]
 
 
-def test_a_boss_floor_next_keeps_the_keys_for_the_player() -> None:
+def test_a_boss_floor_without_a_team_keeps_the_keys_for_the_player() -> None:
     # Hard floor 70 next (a boss floor not beaten): never started, and no other difficulty either -
     # the keys stay for the player's boss fight (the user, 2026-12-13).
     game = ClimbTower(gold=3, top={2: 69, 1: 10})
     log = []
     steps = climb_run(game, log=log)
     assert not game.climbed and game.gold == 3
-    assert any(line.startswith("daily_climb_unavailable stage=7012070 difficulty=2 reason=boss_floor_first")
+    assert any(line.startswith("daily_climb_unavailable stage=7012070 difficulty=2 reason=boss_no_team")
                for line in log)
-    assert (steps[-1]["status"], steps[-1]["reason"], steps[-1]["bossFloor"]) == ("skipped", "boss_floor_first",
+    assert (steps[-1]["status"], steps[-1]["reason"], steps[-1]["bossFloor"]) == ("skipped", "boss_no_team",
                                                                                  "困难 70层: 冰霜蜘蛛")
     assert game.stack[-1] == "towerMap"
     # Normal first by the rule: its boss floor is the stop, Hard is not climbed.
@@ -866,11 +866,11 @@ def test_the_climb_needs_no_silver_key_and_stops_before_a_boss_floor() -> None:
     assert ("towerSelection", (), "StartBattle") in game.pokes
     assert not any(command == "PrepareAutoBattle" for _, _, command in game.pokes)
     assert any(line.startswith("daily_climb_start stage=7012078 difficulty=2 battles=2 keys=3") for line in log)
-    assert any(line.startswith("daily_climb_unavailable stage=7012080 difficulty=2 reason=boss_floor_first")
+    assert any(line.startswith("daily_climb_unavailable stage=7012080 difficulty=2 reason=boss_no_team")
                for line in log)
     final = steps[-1]
     assert (final["status"], final["battles"], final["won"], final["keys"], final["reason"]) == (
-        "done", 2, 2, 2, "boss_floor_first")
+        "done", 2, 2, 2, "boss_no_team")
     assert final["bossFloor"].startswith("困难 80层")
 
 
@@ -908,10 +908,10 @@ def test_a_climb_already_going_is_waited_out_then_the_keys_left_climb_on() -> No
 
 def test_the_climb_rules_defaults() -> None:
     assert daily_rules.defaults()["doomTowerClimb"] == {"enabled": True, "order": "hard", "failures": 5,
-                                                        "afterFailures": "switch"}
+                                                        "afterFailures": "switch", "savedBossTeam": True}
     rule = daily_rules.normalize({"schema": daily_rules.SCHEMA, "doomTowerClimb": {
         "order": "up", "failures": 99, "enabled": False, "afterFailures": "jump"}})["doomTowerClimb"]
-    assert rule == {"enabled": False, "order": "hard", "failures": 10, "afterFailures": "switch"}
+    assert rule == {"enabled": False, "order": "hard", "failures": 10, "afterFailures": "switch", "savedBossTeam": True}
     # Saved before 2026-12-18: the first difficulty kept.
     assert daily_rules.normalize({"doomTowerClimb": {"order": "normal_first"}})["doomTowerClimb"]["order"] == "normal"
     assert daily_rules.normalize({"doomTowerClimb": {"order": "hard_first"}})["doomTowerClimb"]["order"] == "hard"
@@ -966,3 +966,70 @@ def test_the_agent_starts_a_multi_battle_only_with_its_gem_options_off() -> None
     # A poke never runs anything that buys; a tick never switches a buying option on.
     assert '"Buy", "buy", "Purchase", "Gem", "Refill", "Pay", "Offer", "Sell", "Delete", "Remove"' in body
     assert 'return finish("rejected", "refused_value");' in body
+
+class SavedBoss(ClimbTower):
+    outcome = 1
+    attempts_boss = 0
+    filled = True
+
+    def context(self, screen, path):
+        if screen == "towerSelection":
+            if path == [12]:
+                return {"values": {"TeamPower": "200K"}, "children": [{"i": 2, "name": "Squad", "count": 5}]}
+            if path[:2] == [12, 2]:
+                return {"values": {"Filled": self.filled}}
+            if not path:
+                page = super().context(screen, path)
+                page["children"].append({"i": 12, "name": "MySquad"})
+                page["values"]["BattleButtonEnabled"] = True
+                return page
+        if screen == "towerResult":
+            return {"class": "BattleFinishDoomTowerDialogContext", "commands": ["OnWorldPressed"],
+                    "values": {"BattleResultType": self.outcome}}
+        return super().context(screen, path)
+
+    def act(self, screen, path, command):
+        if screen == "towerSelection" and command == "StartBattle" and self.selection % 1000 in BOSSES:
+            assert not self.box and self.gold and self.filled
+            self.attempts_boss += 1
+            self.pop()
+            if self.outcome == 1:
+                self.gold -= 1
+                self.top_floor[self.difficulty] += 1
+            self.push("towerResult")
+        elif screen == "towerResult" and command == "OnWorldPressed":
+            self.pop()
+        else:
+            super().act(screen, path, command)
+
+
+def test_saved_boss_team_single_foreground_then_climb_on():
+    game = SavedBoss(gold=3, top={2: 69})
+    final = climb_run(game)[-1]
+    assert game.attempts_boss == 1 and game.climbed == [(7012071, 2, 2)]
+    assert final["won"] == final["keys"] == 3 and game.gold == 0
+    game = SavedBoss(gold=2, top={2: 68})
+    final = climb_run(game)[-1]
+    assert game.attempts_boss == 1 and game.gold == 0 and final["won"] == 2
+
+
+def test_lost_boss_is_not_retried_on_resume_or_a_later_pass():
+    game = SavedBoss(gold=3, top={2: 69})
+    game.outcome = 2
+    attempts = {}
+    for reason in ("boss_defeat", "boss_attempted"):
+        nav = Navigator(game.ask, sleep=game.sleep, clock=game.clock)
+        climb = DailyClimb({}, nav=nav, sleep=game.sleep, clock=game.clock)
+        climb.boss_attempts = attempts
+        assert climb.start()[-1]["reason"] == reason
+    assert game.gold == 3 and not game.climbed and game.attempts_boss == 1
+
+
+def test_boss_never_starts_disabled_empty_or_with_locked_climb():
+    for enabled, filled, locked, reason in [(False, True, False, "boss_floor_first"),
+                                            (True, False, False, "boss_no_team"),
+                                            (True, True, True, "auto_climb_on")]:
+        game = SavedBoss(gold=3, top={2: 69}, box_enabled=not locked)
+        game.filled = filled
+        assert climb_run(game, {"doomTowerClimb": {"savedBossTeam": enabled}})[-1]["reason"] == reason
+        assert game.attempts_boss == 0 and game.gold == 3 and not game.climbed

@@ -12,12 +12,12 @@ A Windows helper for the Chimera and Hydra fights in **RAID: Shadow Legends**: w
 
 **RAID: Shadow Legends** 奇美拉与六头蛇战斗的 Windows 助手：为队伍编写技能规则，让工具按规则出手，并在实战前离线检验规则。
 
-Current version: **1.1.6** ([release notes / notas da versão](docs/1.1.6-release-notes.md)) · 当前版本：**1.1.6**（[更新说明](docs/1.1.6-release-notes.md)）
+Current version: **1.1.7** ([release notes / notas da versão](docs/1.1.7-release-notes.md)) · 当前版本：**1.1.7**（[更新说明](docs/1.1.7-release-notes.md)）
 
 ## Getting started / 开始使用
 
-1. Download `RSL-Boss-helper-1.1.6.exe` from the latest release and run it; no installation is needed (Windows x64 with the Microsoft Edge WebView2 Runtime).<br>
-   从最新版本下载 `RSL-Boss-helper-1.1.6.exe` 直接运行，无需安装（Windows x64，需要 Microsoft Edge WebView2 运行库）。
+1. Download `RSL-Boss-helper-1.1.7.exe` from the latest release and run it; no installation is needed (Windows x64 with the Microsoft Edge WebView2 Runtime).<br>
+   从最新版本下载 `RSL-Boss-helper-1.1.7.exe` 直接运行，无需安装（Windows x64，需要 Microsoft Edge WebView2 运行库）。
 2. Start RAID, pick your account in the tool and choose Chimera or Hydra. Open the boss preparation screen and the tool reads your team.<br>
    打开游戏，在工具中选择账号和奇美拉或六头蛇模式。打开 Boss 准备界面，工具会读取你的队伍。
 3. Write rules in **Action rules** (or import a strategy someone shared) and set **Battle Goals**. On the preparation screen, click **Start** under **Controller**: the tool starts the battle and plays it from the opening.<br>
@@ -25,18 +25,16 @@ Current version: **1.1.6** ([release notes / notas da versão](docs/1.1.6-releas
 4. After updating the tool, restart the game once. Your strategies are kept in `%LOCALAPPDATA%\RSL-Boss-helper` and carried over from earlier versions automatically.<br>
    更新工具后请重启一次游戏。策略保存在 `%LOCALAPPDATA%\RSL-Boss-helper`，旧版本的策略会自动带过来。
 
-## What's new in 1.1.6 / 1.1.6 新功能
+## What's new in 1.1.7 / 1.1.7 新功能
 
-- **Game 11.90 support:** Hydra and Chimera simulations work again after the game update (Hydra showed 0 damage, the Chimera's did not run).<br>
-  **适配游戏 11.90：** 游戏更新后六头蛇模拟伤害为 0、奇美拉模拟无法运行的问题已修复。
-- **One-click update:** the **Check for updates** button next to the version downloads a new version and restarts into it.<br>
-  **一键更新：** 版本号旁的「检查更新」可以下载新版本并重启到新版本。
-- **Trial champions (Chimera):** in **Battle Goals**, lists the champions in your roster whose skills apply what the required trials need.<br>
-  **试炼可用英雄（奇美拉）：** 在「战斗目标」中列出斗士库里技能能满足必要试炼的英雄。
-- **Action rules grouped by champion**, with a champion filter and a hint for champions without a default skill order.<br>
-  **行动规则按英雄分组**，可以只看某个英雄的规则；没有默认技能顺序的英雄会有提示。
-- **More detailed simulation reports:** why a trial did not start, a condition check per trial, and per-target damage and health in the action log.<br>
-  **模拟报告更详细：** 试炼没开始的原因、每个试炼的条件检查，以及出手记录里每个目标的伤害和血量。
+- **Daily** — Choose Daily and Advanced Quests, review resource settings, and resume unfinished steps the same day. Doom Tower can try each new boss floor once with the team RAID loads.<br>
+  **日常**　勾选日常和高级任务，检查资源设置后开始，当天可继续未完成步骤。末日之塔可用游戏带入的队伍挑战首领层，每轮每层一次。
+- **Events** — Check local times, personal milestones, points and group rewards for tournaments and events.<br>
+  **赛程**　查看锦标赛和活动的本地时间、积分、个人里程碑及小组排名奖励。
+- **Battles** — Pick a cleared Campaign or Dungeon stage and team in RAID. Set a battle limit or an optional score target (experimental). Inbox refills and gem spending are off by default.<br>
+  **普通战斗**　在游戏内选好已通关的战役或副本关卡及队伍，可设场次上限或积分目标（实验性）。默认不使用邮箱能量瓶和宝石。
+- **Multi-account launch (experimental)** — Start saved Plarium Play accounts in order. Running accounts are skipped. The launcher may restart.<br>
+  **多账号启动（实验性）**　按勾选顺序启动 Plarium Play 已登录账号，跳过正在运行的账号。切换时可能重启启动器。
 
 ## Features / 主要功能
 

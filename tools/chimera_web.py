@@ -2733,13 +2733,28 @@ class ChimeraService:
             check()
             return cls.daily_claim(pid, phase, sleep=sleep, check=check)
 
+        def prepare_retry(results):
+            pending = daily_rerun.retry_phases(results)
+            # If a pass was interrupted, include completed phases with a retriable error
+            # still on the board. Never re-open a completed spend just because another failed.
+            pending.update(daily_rerun.retry_phases(job["steps"]))
+            progress.done.difference_update(pending)
+            for name in ("classic", "tag"):
+                if name in pending:
+                    progress.losses[name].clear()
+            log(f"daily_retry_phases pending={sorted(pending)} kept={sorted(progress.done)}")
+            with cls.DAILY_JOBS_LOCK:
+                for row in daily_rerun.open_quests(job["steps"]):
+                    row["pendingRetry"] = True
+
         def put(step: dict[str, Any]) -> None:
             if step.get("step") == "rerun" and step.get("status") == "waiting":
-                progress.done.clear()
-                for name in ("classic", "tag", "forest", "battle"):
-                    progress.losses[name].clear()
                 progress.round = step["round"]
                 progress.save()
+            if step.get("status") in ("failed", "skipped", "unavailable", "done"):
+                log("daily_outcome " + " ".join(f"{key}={step[key]}" for key in
+                    ("step", "kind", "prototypeId", "status", "reason", "done", "required", "won", "lost", "keys")
+                    if step.get(key) is not None))
             key = (step.get("step"), step.get("phase"), step.get("questId"))
             with cls.DAILY_JOBS_LOCK:
                 if step.get("step") in ("crypts", "tower", "towerClimb", "ironTwins"):
@@ -2749,7 +2764,8 @@ class ChimeraService:
                 for index, existing in enumerate(job["steps"]):
                     if (existing.get("step"), existing.get("phase"), existing.get("questId")) == key:
                         # A later pass that found nothing left to do keeps the line of what was done.
-                        if existing.get("status") in ("done", "submitted") and step.get("status") in ("skipped", "nothing"):
+                        if (existing.get("status") in ("done", "submitted") and step.get("status") in ("skipped", "nothing")
+                                and existing.get("reason") != "boss_floor_first"):
                             break
                         job["steps"][index] = step
                         break
@@ -2825,12 +2841,36 @@ class ChimeraService:
             names.update(cls.quest_names(pid))
             nav = daily_ui.Navigator(ask, log=log, stopped=stop.is_set, sleep=sleep)
             nav.resume_background = return_requested
+
+            def recovering(active):
+                with cls.DAILY_JOBS_LOCK:
+                    for row in reversed(job["steps"]):
+                        if row.get("step") == "battle" and row.get("status") == "running":
+                            if active:
+                                row["recovering"] = True
+                            else:
+                                row.pop("recovering", None)
+                            break
+
+            nav.recovering = recovering
             if progress.resumed:
                 # A player can stop while the game is still fighting. Let it settle
                 # before deciding which quests remain and moving through any screens.
                 nav.state()
             board = read_board()
             progress.align(board)
+            with cls.DAILY_JOBS_LOCK:
+                for row in progress.steps:
+                    row.pop("pendingRetry", None)
+                    row.pop("recovering", None)
+                    if row.get("step") == "battle" and type(row.get("questId")) is int:
+                        quest = next((q for group in ("daily", "advanced") for q in board.get(group, [])
+                                      if q.get("questId") == row["questId"]), None)
+                        if quest:
+                            row["done"] = max(int(row.get("done") or 0), int(quest.get("done") or 0))
+                            if quest.get("status") in ("claimable", "claimed"):
+                                row["status"] = "done"
+                                row.pop("reason", None)
             if progress.resumed:
                 daily_modes.recover_screen(nav)
             if "first" not in progress.done or any(row.get("status") == "claimable"
@@ -2868,6 +2908,7 @@ class ChimeraService:
                                                     report=put, log=log, stopped=stop.is_set, sleep=sleep,
                                                     on_done=claim_after, stage_name=cls.QUEST_CATALOG.stage_name)
             climb.failures, crypts.lost, fortress.lost = carried["climb"], carried["crypts"], carried["fortress"]
+            climb.boss_attempts, climb.checkpoint = progress.boss_attempts, progress.save
             tower.losses = carried["tower"]
             arena.attempts = {daily_arena.CLASSIC: carried["classic"], daily_arena.TAG: carried["tag"]}
             tower.left = {d for d, count in tower.losses.items() if count > int(tower.rule.get("retries") or 0)}
@@ -2967,10 +3008,9 @@ class ChimeraService:
 
         desktop_lifecycle_log(f"daily_run_start pid={pid}")
         try:
-            # Quests cut short by the screens, the network, energy or a busy background slot: the whole
-            # run again after a wait (the user's wish, 2026-12-15).
+            # Repeat unfinished phases after the configured wait.
             daily_rerun.run(one_pass, lambda: cls.load_daily_rules(pid)["rerun"], stop, put, log,
-                            on_error=note_error, initial_round=progress.round)
+                            on_error=note_error, initial_round=progress.round, prepare_retry=prepare_retry)
         except Exception as error:  # the run ends; the board says what was done
             log(f"daily_run_failed {type(error).__name__}: {error}")
             note_error(str(error))

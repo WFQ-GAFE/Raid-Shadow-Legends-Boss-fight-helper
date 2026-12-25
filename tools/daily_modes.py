@@ -89,6 +89,8 @@ FF_SPEND_LIMIT = 45          # battles spending the day's energy (30 a day; a lo
 BATTLE_WAIT = 1200.0         # the longest battle
 LIST_READS = 5               # a list read again this often while the game rebuilds it
 LIST_CHANGED = ("bad_item", "bad_path", "path_ends_at_list")
+MAP_CHANGED = (*LIST_CHANGED, "map_changed", "no_view", f"no_{CC_MAP}", f"no_{FF_MAP}",
+               f"no_Items_on_{CC_MAP}", f"no_Items_on_{FF_MAP}")
 VIEW_MOVED_TRIES = 5         # a press the agent refused because the views moved is tried this often
 PAUSE_CURSOR = (0.04, 0.1)   # the hero list's keyboard moves and adds (the user, 2026-12-20: adding was slow)
 HERO_ITEM = "SelectableHeroAvatarContext"  # a hero in a team screen's list
@@ -259,7 +261,7 @@ class Views:
         return answer.get("now")
 
     def poke(self, name: str, command: str, path: list[int] | tuple[int, ...] = (), *,
-             span: tuple[float, float] = PAUSE_LOOK) -> None:
+             span: tuple[float, float] = PAUSE_LOOK, expected: dict[str, Any] | None = None) -> None:
         """One command of the view (or its child at `path`) as a click, after a look."""
         if self.nav.stopped():
             raise daily_ui.UiStop("stopped")
@@ -270,6 +272,10 @@ class Views:
                 raise daily_ui.UiStop(f"no_{name}")
             answer = self.nav.ask(daily_ui.REQUEST_UI_PROBE, [root, 1, *(value + 1 for value in path)], 10.0)
             context = answer.get("context") if isinstance(answer.get("context"), dict) else {}
+            if expected is not None:
+                # Check the item again after the pause, immediately before clicking it.
+                if answer.get("status") != "captured" or not self.same_item(expected, context.get("values") or {}):
+                    raise daily_ui.UiStop(answer.get("reason") or "map_changed")
             reason = ""
             if not path and context.get("class") not in (None, name):
                 reason = f"class_changed:{context.get('class')}"
@@ -316,24 +322,70 @@ class Views:
                 raise daily_ui.UiStop("no_change")
             self.nav.sleep(0.5)
 
+    @staticmethod
+    def same_item(wanted, actual):
+        return all(wanted.get(k) == actual.get(k) for k in
+                   ("Id", "Type", "State", "Zone", "FrameColor", "Label"))
+
+    def _recover(self, delay):
+        self.nav.recovering(True)
+        try:
+            self.nav.sleep(delay)
+        finally:
+            self.nav.recovering(False)
+
+    def map_click(self, name, item, command, check_difficulty):
+        # Retry only a failed lookup or an explicitly rejected stale index. Never repeat
+        # a successful click (an empty forest tile can spend energy).
+        values, index = item["values"], item["index"]
+        for attempt in range(3):
+            if not check_difficulty():
+                raise daily_ui.UiStop("map_difficulty_changed")
+            try:
+                if attempt:
+                    items = self.list_items(name, ["Items"])
+                    matches = [entry for entry in items if self.same_item(values, entry["values"])
+                               and (entry["index"] == index or values.get("Id") or values.get("Label"))]
+                    if len(matches) != 1:
+                        raise daily_ui.UiStop("map_changed")
+                    index = matches[0]["index"]
+                    if not check_difficulty():
+                        raise daily_ui.UiStop("map_difficulty_changed")
+                path = self.child(name, ["Items", index])
+                self.poke(name, command, path, expected=values)
+                item["index"] = index
+                return path
+            except daily_ui.UiStop as stop:
+                if str(stop) not in MAP_CHANGED or attempt == 2:
+                    raise
+                self.nav.log(f"daily_map_recover view={name} index={index} id={values.get('Id')} "
+                             f"reason={stop} retry={attempt+1}")
+                self._recover(0.5)
+
     def list_items(self, name: str, names: list[Any], depth: int = 0) -> list[dict[str, Any]]:
         """A list's items (the list named by `names`), each probed: [{"index", "values", "children"}].
         A list the game rebuilds while it is read (the map back from a battle: an item gone between the
         count and its probe, live 2026-12-18) is read again from the start."""
         for attempt in range(LIST_READS):
             try:
-                return self._list_items(name, names, depth)
+                entries = self._list_items(name, names, depth)
+                if name in (CC_MAP, FF_MAP) and names == ["Items"] and not entries and attempt < LIST_READS - 1:
+                    raise daily_ui.UiStop("map_changed")
+                return entries
             except daily_ui.UiStop as stop:
-                if str(stop) not in LIST_CHANGED or attempt == LIST_READS - 1:
+                retry = MAP_CHANGED if name in (CC_MAP, FF_MAP) else LIST_CHANGED
+                if str(stop) not in retry or attempt == LIST_READS - 1:
                     raise
-                self.nav.log(f"daily_mode_list_changed view={name} list={names} reason={stop}")
-                self.nav.sleep(1.0)
+                self.nav.log(f"daily_mode_list_changed view={name} list={names} reason={stop} retry={attempt+1}")
+                self._recover(1.0)
         raise daily_ui.UiStop("list_unreadable")
 
     def _list_items(self, name: str, names: list[Any], depth: int) -> list[dict[str, Any]]:
         path = self.child(name, names)
         children = self.probe(name, path[:-1]).get("children") or []
         entry = next((item for item in children if isinstance(item, dict) and item.get("i") == path[-1]), {})
+        if name in (CC_MAP, FF_MAP) and entry.get("name") != names[-1]:
+            raise daily_ui.UiStop("map_changed")
         count = int(entry.get("count") or (entry.get("context") or {}).get("count") or 0)
         # The view looked up once for the whole list (the forest map has 400 items: a lookup per item
         # doubled the requests); a view list that changed meanwhile reads the list again.
@@ -534,6 +586,9 @@ class DailyModes:
     # -- Cursed City -----------------------------------------------------------------------------
     def cursed_city(self) -> dict[str, Any]:
         self.enter("CursedCity", CC_MAP)
+        difficulty = self.city_difficulty()
+        if difficulty is None:
+            raise daily_ui.UiStop("map_difficulty_changed")
         items = self.views.list_items(CC_MAP, ["Items"])
         stages = sorted((item for item in items if item["values"].get("Type") == CC_COMMON
                          and item["values"].get("State") == CC_COMPLETED),
@@ -549,7 +604,7 @@ class DailyModes:
             if quest.get("status") != "open":
                 break
             label = str(item["values"].get("Label") or item["values"].get("Id"))
-            self.views.poke(CC_MAP, "OpenSelectionDialog", self.views.child(CC_MAP, ["Items", item["index"]]))
+            self.views.map_click(CC_MAP, item, "OpenSelectionDialog", lambda: self.city_difficulty() == difficulty)
             self.views.wait((CC_SELECTION,))
             squad = self.views.values(CC_SELECTION, self.views.child(CC_SELECTION, ["MySquad"]))
             if not squad.get("TeamPower"):  # no team kept for this stage: the player's to set up
@@ -645,7 +700,7 @@ class DailyModes:
                 item = stages[0]
                 stage = (difficulty, int(item["values"].get("Id") or 0))
                 label = str(item["values"].get("Label") or stage[1])
-                self.views.poke(CC_MAP, "OpenSelectionDialog", self.views.child(CC_MAP, ["Items", item["index"]]))
+                self.views.map_click(CC_MAP, item, "OpenSelectionDialog", lambda: self.city_difficulty() == difficulty)
                 self.views.wait((CC_SELECTION,))
                 squad = self.views.values(CC_SELECTION, self.views.child(CC_SELECTION, ["MySquad"]))
                 slots = self.views.list_items(CC_SELECTION, ["MySquad", "Squad"])
@@ -746,7 +801,7 @@ class DailyModes:
 
         return kind(FF_OPENS) + kind(FF_FIGHTS) + kind((FF_EMPTY,))[:1]
 
-    def open_slot(self, item: dict[str, Any]) -> tuple[bool, bool]:
+    def open_slot(self, item: dict[str, Any], difficulty: int) -> tuple[bool, bool]:
         """A slot that is no battle clicked as a player clicks it: whether it was passed (one energy),
         and whether it turned into something else (the game's notices: an empty slot may become a chest
         or an enemy, a chest a mimic; test account C 2026-12-19: EE22 and EE4 cost nothing and stayed open,
@@ -754,9 +809,8 @@ class DailyModes:
         label = str(item["values"].get("Label") or item["index"])
         kind = item["values"].get("Type")
         before = self.energy()
-        path = self.views.child(FF_MAP, ["Items", item["index"]])
         self._put(status="running", stageName=label)
-        self.views.poke(FF_MAP, "OnClick", path)
+        path = self.views.map_click(FF_MAP, item, "OnClick", lambda: not difficulty or self.forest_difficulty() == difficulty)
         passed = changed = False
         now = kind
         for _ in range(8):
@@ -872,7 +926,7 @@ class DailyModes:
             item = queue.pop(0)
             tried.add((item["index"], item["values"].get("Type")))
             if item["values"].get("Type") not in FF_FIGHTS:
-                passed, changed = self.open_slot(item)
+                passed, changed = self.open_slot(item, difficulty)
                 battles += 1  # an action that spends energy, as a battle does
                 if not quest_only:
                     self.step.update(opened=int(self.step.get("opened") or 0) + (1 if passed else 0))
@@ -880,7 +934,7 @@ class DailyModes:
                     queue, scanned = [], False
                 continue
             label = str(item["values"].get("Label") or item["index"])
-            self.views.poke(FF_MAP, "OnClick", self.views.child(FF_MAP, ["Items", item["index"]]))
+            self.views.map_click(FF_MAP, item, "OnClick", lambda: not difficulty or self.forest_difficulty() == difficulty)
             self.views.wait((FF_SELECTION,))
             self._put(status="running", stageName=label)
             self.roll()

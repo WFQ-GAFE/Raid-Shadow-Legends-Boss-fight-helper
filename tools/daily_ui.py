@@ -185,6 +185,7 @@ class Navigator:
         self.box_looked_at: float | None = None
         self.auto_looked_at: float | None = None  # when a running battle's auto button was looked at
         self.resume_background: Callable[[], bool] = lambda: False
+        self.recovering: Callable[[bool], None] = lambda active: None
 
     def observe(self) -> dict[str, Any]:
         """Read once without pressing buttons, clearing overlays or enabling Auto."""
@@ -361,6 +362,8 @@ class Navigator:
                 break
             self.sleep(1.0)
         if answer.get("status") != "pressed":
+            self.log(f"daily_ui_rejected action={PRESS_NAMES.get(action, action)} front={before[0]} "
+                     f"reason={answer.get('reason')}")
             raise UiStop(answer.get("reason") or "press_failed")
         name = PRESS_NAMES.get(action, str(action)) if request == REQUEST_UI_PRESS else "arena_continue"
         self.log(f"daily_ui_press {name} {argument} on={before[0]}")
@@ -527,6 +530,23 @@ class Navigator:
 
     def to_stage(self, stage: dict[str, Any], *, region_of: dict[int, int], last_stage: int = 0,
                  area: str | None = None, campaign: bool | None = None, list_only: bool = False) -> dict[str, Any] | None:
+        # Retry only a rejected navigation command. No StartBattle, purchase or accepted
+        # click is replayed here, even when a response times out.
+        for attempt in range(STALE_READS + 1):
+            try:
+                return self._navigate_stage(stage, region_of=region_of, last_stage=last_stage, area=area,
+                                            campaign=campaign, list_only=list_only)
+            except UiStop as stop:
+                if not str(stop).startswith("not_on_") or attempt == STALE_READS:
+                    raise
+                self.log(f"daily_ui_stage_recover stage={stage['id']} reason={stop} retry={attempt + 1}")
+                self.recovering(True)
+                try:
+                    self.sleep(0.5 * (attempt + 1))
+                finally:
+                    self.recovering(False)
+
+    def _navigate_stage(self, stage, *, region_of, last_stage, area, campaign, list_only):
         """On the team selection of this stage, reached through the screens. The stage's area:
         campaign, dungeon or factionWars (each with its battle menu entry, map and stage list).
         list_only: on the stage list that shows it (its screens returned), the stage not clicked."""

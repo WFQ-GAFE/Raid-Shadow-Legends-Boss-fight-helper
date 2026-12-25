@@ -37,8 +37,8 @@ that press opens a box that never closed), and its window replays one floor. A w
 key; the climb stops at a lost battle (the game's text: "当所有关卡完成，当你能量用完，或当你的队伍被
 击败时，战斗将停止"), then it starts again from that floor; more lost climbs at one floor than the rule
 allows (5 by default) and the next difficulty is climbed (or, as the rule says, the climb stops,
-the keys kept); a difficulty with all 120 floors beaten is passed too. A boss floor next is the player's:
-the climb stops there and the keys left stay for the player's boss fight (no other difficulty).
+the keys kept); a difficulty with all 120 floors beaten is passed too. A new boss floor can be tried once in the foreground with the team
+shown by the game. With no team or after a defeat, keep the remaining keys on this difficulty.
 """
 from __future__ import annotations
 
@@ -590,6 +590,8 @@ class DailyClimb:
         self.difficulty: int | None = None  # the climbing difficulty
         self.runs = 0
         self.failures: dict[int, int] = {}  # lost climbs by floor (stage id)
+        self.boss_attempts: dict[int, int] = {}
+        self.checkpoint: Callable[[], None] = lambda: None
         self.left = False                   # a difficulty left for its lost climbs
         self.unavailable = ""               # why a difficulty's map could not be reached
         self.box_problem = ""               # why the auto climb box could not be ticked
@@ -664,14 +666,22 @@ class DailyClimb:
             if isinstance(header, str) and header:
                 self._put(stageName=f"{self.difficulty_name(difficulty)} {header}".strip())
             if found[0] == "bosses":
-                # A boss floor next is the player's: the climb never starts a boss battle, and the
-                # keys left stay for it - no other difficulty (the user, 2026-12-13: "不要切换，剩下
-                # 一把我要用在boss上的").
-                self.log(f"daily_climb_unavailable stage={stage} difficulty={difficulty} reason=boss_floor_first")
-                self.nav.back(state, "towerSelection")
-                if self.step is not None and self.step.get("stageName"):
-                    self.step.setdefault("bossFloor", self.step["stageName"])
-                raise TowerStop("boss_floor_first")
+                try:
+                    if not self.rule["savedBossTeam"]:
+                        raise TowerStop("boss_floor_first")
+                    self._boss_once(stage, difficulty, keys)
+                except TowerStop as stop:
+                    self.log(f"daily_climb_unavailable stage={stage} difficulty={difficulty} reason={stop}")
+                    state = self.nav.state()
+                    if (daily_ui.front(state) == "towerSelection"
+                            and _part(state, "towerSelection").get("stage") == stage):
+                        self.nav.back(state, "towerSelection")
+                    if self.step and self.step.get("stageName"):
+                        self.step["bossFloor"] = self.step["stageName"]
+                    raise
+                if keys == 1:
+                    return {"battles": 0, "complete": True}
+                continue
             if not self._box_ticked():
                 self.nav.back(self.nav.state(), "towerSelection")
                 raise TowerStop(self.box_problem)
@@ -756,6 +766,104 @@ class DailyClimb:
         self._count(rewards, difficulty, stage)
         return not self.order or self.order[0] != difficulty
 
+    def _boss_once(self, stage: int, difficulty: int, keys: int) -> None:
+        """One foreground battle on an unbeaten boss, with the lineup the game restored."""
+        if stage in self.boss_attempts:
+            raise TowerStop("boss_attempted")
+        screen = "towerSelection"
+        team = None
+        for attempt in range(4):
+            if attempt:
+                self.sleep(0.5)
+            state = self.nav.state()
+            selection = _part(state, screen)
+            if daily_ui.front(state) != screen or selection.get("stage") != stage:
+                raise TowerStop("other_stage")
+            page = self.nav.probe(screen)
+            team = None
+            values = page.get("values") or {}
+            if selection.get("passed") is not False or values.get("IsBossStage") is False:
+                raise TowerStop("other_stage")
+            squad = next((c for c in page.get("children") or [] if c.get("name") == "MySquad"), None)
+            if squad:
+                data = self.nav.probe(screen, [squad["i"]])
+                power = (data.get("values") or {}).get("TeamPower")
+                slots = next((c for c in data.get("children") or [] if c.get("name") == "Squad"), {})
+                count = slots.get("count") or (slots.get("context") or {}).get("count") or 0
+                if isinstance(count, int) and 1 <= count <= 5:
+                    filled = sum((self.nav.probe(screen, [squad["i"], slots["i"], i]).get("values") or {})
+                                 .get("Filled") is True for i in range(count))
+                    if filled and power and any(ch in "123456789" for ch in str(power)):
+                        team = (filled, count, power)
+                        if values.get("BattleButtonEnabled") is True:
+                            break
+                    else:
+                        team = None
+        self.log(f"daily_climb_boss_team stage={stage} team={team} enabled={values.get('BattleButtonEnabled')} "
+                 f"hasSquad={bool(squad)} slots={count if squad else 0}")
+        if not team:
+            raise TowerStop("boss_no_team")
+        if values.get("BattleButtonEnabled") is not True:
+            raise TowerStop("start_disabled")
+        path = self.nav.path_to(screen, ["AutoClimbCheckbox"])
+        box = self.nav.probe(screen, path).get("values") or {}
+        if box.get("Selected") is True and box.get("Enabled") is True:
+            self.nav.tick(screen, "Selected", False, ["AutoClimbCheckbox"])
+        if (self.nav.probe(screen, path).get("values") or {}).get("Selected") is not False:
+            raise TowerStop("auto_climb_on")
+        state = self.nav.state()
+        selection = _part(state, screen)
+        if (daily_ui.front(state) != screen or selection.get("stage") != stage
+                or selection.get("passed") is not False or gold_keys(state) != keys):
+            raise TowerStop("other_stage")
+        multi = _part(selection, "superRaid")
+        if selection.get("multiplier") != 1 or (multi.get("enabled") and multi.get("active")):
+            raise TowerStop("super_raid_unknown")
+        # A stop, timeout, or another pass must never turn an ambiguous start into a second click.
+        self.boss_attempts[stage] = 1
+        self._put(status="running", bossActive=True, current=1, total=1)
+        self.checkpoint()
+        self.log(f"daily_climb_boss_start stage={stage} difficulty={difficulty} keys={keys}")
+        try:
+            state = self.nav.poke(state, screen, "StartBattle")
+            deadline = self.clock() + CLIMB_SHOW_WAIT
+            while daily_ui.front(state) != "towerResult":
+                if daily_ui.front(state) == "messageBox":
+                    raise TowerStop("game_question")
+                if self.clock() >= deadline:
+                    raise daily_ui.UiStop("boss_result_unknown")
+                self.sleep(0.5)
+                state = self.nav.state()
+            for attempt in range(6):
+                result = self.nav.probe("towerResult")
+                outcome = (result.get("values") or {}).get("BattleResultType")
+                if outcome in (1, 2, 3):
+                    break
+                self.sleep(0.4)
+            self.log(f"daily_climb_boss_result stage={stage} outcome={outcome}")
+            if "OnWorldPressed" in (result.get("commands") or []):
+                self.nav.poke(state, "towerResult", "OnWorldPressed")
+            else:
+                self.nav.to_village(state)
+            if outcome not in (1, 2, 3):
+                raise daily_ui.UiStop("boss_result_unknown")
+            self.step["battles"] += 1
+            if outcome != 1:
+                self.step["lost"] += 1
+                raise TowerStop("boss_defeat")
+            self.step["won"] += 1
+            self.step["keys"] += 1
+            for attempt in range(6):
+                state = self.nav.to_tower(difficulty)
+                tower = _part(state, "towerMap")
+                if (on_map(state, difficulty) and _part(state, "towerKeys").get("gold") == keys - 1
+                        and any(e[0] == stage and e[1] == 2 for e in tower.get("bosses") or [] if len(e) >= 2)):
+                    return
+                self.sleep(0.6)
+            raise daily_ui.UiStop("boss_result_unknown")
+        finally:
+            self.step.pop("bossActive", None)
+
     def _box_ticked(self) -> bool:
         """The team screen's "background auto climb" box ticked (the game's default), read again
         after a tick: the start button starts a battle in the foreground without it."""
@@ -805,6 +913,8 @@ class DailyClimb:
                      "keys": 0}
         try:
             launched = self.launch()
+            if launched.get("complete"):
+                return [self._put(status="done")]
             self.runs = 1
             return [self._put(status="running", current=0, total=launched["battles"])]
         except TowerStop as stop:  # earlier results read before it may have counted won floors
@@ -831,6 +941,8 @@ class DailyClimb:
                 if self.runs >= CLIMB_LIMIT_COUNT:
                     raise TowerStop("too_many_runs")
                 launched = self.launch()
+                if launched.get("complete"):
+                    break
                 self.runs += 1
                 self._put(status="running", current=0, total=launched["battles"])
             result = self._put(status="done")

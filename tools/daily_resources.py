@@ -383,14 +383,18 @@ class DailyResources:
 
     def market(self, step: dict[str, Any], rule: dict[str, Any]) -> None:
         champions = True  # until the roster turns out full
+        excluded = set()
         while step["done"] < step["required"]:
             if self.stopped():
                 raise ResourceStop("stopped")
             self.report({**step, "status": "running"})
             state = self.nav.to_building("market")
-            items = [item for item in state.get("market") or [] if isinstance(item, dict)]
+            items = [item for item in state.get("market") or []
+                     if isinstance(item, dict) and item.get("id") not in excluded]
             item = choose_item(items, rule["mysteryFirst"], champions)
-            if item is None:
+            if item is None or len(excluded) >= 4:
+                if excluded:
+                    raise ResourceStop("not_a_silver_purchase")
                 raise ResourceStop("nothing_to_buy" if champions else "roster_full")
             before = step["done"]
             state = self.nav.press(state, daily_ui.MARKET_BUY, int(item["id"]))
@@ -404,8 +408,15 @@ class DailyResources:
             self.log(f"daily_market_dialog item={item['id']} type={item.get('type')} silver={item['silver']} "
                      f"front={top} screens={sorted(state.get('screens') or {})}")
             if top == "heroInfo":
-                if not self.buy_champion(state, item):
-                    champions = False
+                try:
+                    if not self.buy_champion(state, item):
+                        champions = False
+                        continue
+                except ResourceStop as error:
+                    if str(error) != "not_a_silver_purchase":
+                        raise
+                    excluded.add(item["id"])
+                    self.nav.to_village()
                     continue
             elif top == "prizeInfo":
                 # The item window (live 2026-12-13: a Mystery Shard opened it, Cancel and Get; Get
@@ -417,7 +428,8 @@ class DailyResources:
                         or len([b for b in prize.get("buttons") or [] if b != "Close"]) != 1):
                     self.log(f"daily_resource_market_window item={item['id']} action={prize.get('action')} price={price}")
                     self.nav.back(state, "prizeInfo")
-                    raise ResourceStop("not_a_silver_purchase")
+                    excluded.add(item["id"])
+                    continue
                 state = self.nav.press(state, daily_ui.PRIZE_BUY, silver)
                 if daily_ui.front(state) == "buySlots" and item.get("type") in HERO_ITEMS:
                     self.nav.to_village(state)
@@ -946,21 +958,28 @@ class DailyResources:
         """A market champion: its page opens, no question; its Get button buys it for silver. False
         when the roster is full: the game's offer of slots for gems is closed, never bought."""
         deadline = self.clock() + daily_ui.CHANGE_WAIT
+        mismatches = 0
         while True:  # the press may come back on the market's own change, the page a moment later
             info = state.get("heroInfo") if isinstance(state.get("heroInfo"), dict) else {}
             if daily_ui.front(state) != "heroInfo" or info.get("item") not in (None, 0, int(item["id"])):
                 self.log(f"daily_market_changed expected={item['id']} actual={info.get('item')} front={daily_ui.front(state)}")
                 raise ResourceStop("no_champion_page")
             if info.get("item") == int(item["id"]) and info.get("buy") and not info.get("busy"):
-                break
+                valid = (info.get("gems") == 0 and info.get("other") == 0 and info.get("silver") == item["silver"])
+                self.log(f"daily_market_price item={item['id']} expected={item['silver']} "
+                         f"silver={info.get('silver')} gems={info.get('gems')} other={info.get('other')} "
+                         f"matched={valid} read={mismatches+1}")
+                if valid:
+                    break
+                mismatches += 1
+                if mismatches >= 4 or self.clock() >= deadline:
+                    raise ResourceStop("not_a_silver_purchase")
             if self.clock() > deadline:
                 self.log(f"daily_resource_no_champion_page item={item['id']} type={item.get('type')} "
                          f"front={daily_ui.front(state)} page_item={info.get('item')}")
                 raise ResourceStop("no_champion_page")
             self.sleep(0.5)
             state = self.nav.state()
-        if info.get("gems") or info.get("other") or info.get("silver") != item["silver"]:
-            raise ResourceStop("not_silver")
         try:
             state = self.nav.press(state, daily_ui.MARKET_HERO_BUY, int(item["id"]))
         except daily_ui.UiStop as stop:

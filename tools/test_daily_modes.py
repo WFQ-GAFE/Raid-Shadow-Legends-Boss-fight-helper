@@ -644,7 +644,7 @@ def test_quests_off_or_absent_are_left_alone_and_the_battle_module_leaves_them_t
     results, _, _ = run(game, enabled=lambda prototype: False)
     assert results == [] and not game.pokes
     board = {"advanced": [quest(CURSED_CITY), quest(GRIM_FOREST), {**quest(5362005), "questId": 5}]}
-    assert [row["prototypeId"] for row in daily_battles.battle_quests(board)] == [5362005]
+    assert daily_battles.battle_quests(board) == []  # silver keys belong to DailyTower
 
 
 def test_the_helpers() -> None:
@@ -973,3 +973,25 @@ def test_the_spend_rules_are_on_by_default() -> None:
     assert daily_rules.normalize({})["modes"] == {"forestEnergy": True, "cityKeys": True, "cityLosses": 2}
     assert daily_rules.normalize({"modes": {"cityKeys": False, "cityLosses": 9}})["modes"] == \
         {"forestEnergy": True, "cityKeys": False, "cityLosses": 5}
+
+def test_map_child_late_after_a_win_and_slot_moved_at_click():
+    class Loading(Game):
+        late = moved = False
+
+        def context(self, view, path):
+            if self.battles and view == CC_MAP and not path and not self.late:
+                self.late = True
+                return {"class": view, "children": []}
+            return super().context(view, path)
+
+        def ask(self, kind, ids, timeout):
+            if kind == REQUEST_UI_POKE and self.late and not self.moved and ids[0] >= 1000 and len(ids) == 5:
+                self.moved = True
+                self.stages[0], self.stages[1] = self.stages[1], self.stages[0]
+                return {"status": "rejected", "reason": "bad_item"}
+            return super().ask(kind, ids, timeout)
+
+    game = Loading(stages=list(NEW_STAGES), day_keys=8)
+    results, _, _ = run(game, rules=city_rules())
+    assert game.moved and game.late and results[0]["won"] == 3
+    assert game.battles == [("C3", True), ("C4", True), ("", True)]

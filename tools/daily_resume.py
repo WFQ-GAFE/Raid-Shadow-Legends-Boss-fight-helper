@@ -23,6 +23,7 @@ class Progress:
         self.steps = []
         self.board = []
         self.round = 0
+        self.boss_attempts = {}
         self.resumed = False
 
     def load(self):
@@ -36,6 +37,28 @@ class Progress:
             if not board or not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
                 return False
             self.done, self.steps, self.board, self.round = done, steps, board, number
+            self.boss_attempts = {int(stage): 1 for stage in raw.get("bossAttempts", [])}
+            if "bossAttempts" not in raw:
+                # Older versions marked the phase complete even when navigation failed.
+                from daily_rerun import retry_phases
+                if number and not done:
+                    # The former rerun timer cleared all progress before waiting. Restore
+                    # only completed phases with explicit evidence in that checkpoint.
+                    for row in steps:
+                        if row.get("status") != "done":
+                            continue
+                        phase = {"tower": "silver", "ironTwins": "fortress", "crypts": "crypts",
+                                 "towerClimb": "climb"}.get(row.get("step"))
+                        if row.get("tokens"):
+                            phase = row.get("mode")
+                        if row.get("spend") in ("cityKeys", "forestEnergy"):
+                            phase = "city" if row["spend"] == "cityKeys" else "forest"
+                        if phase:
+                            done.add(phase)
+                done.difference_update(retry_phases(steps))
+                if any(s.get("step") == "towerClimb" and s.get("reason") == "boss_floor_first" for s in steps):
+                    done.discard("climb")
+                steps[:] = [s for s in steps if not (s.get("step") == "battle" and s.get("prototypeId") == 5362005)]
             self.losses.update(losses)
             self.resumed = True
             return True
@@ -49,6 +72,7 @@ class Progress:
         if self.board and self.board != current:
             self.done.clear()
             self.steps.clear()
+            self.boss_attempts.clear()
             for counts in self.losses.values():
                 counts.clear()
             self.resumed = False
@@ -58,7 +82,7 @@ class Progress:
     def save(self):
         if self.board:
             atomic_write_json(self.path, {"version": 1, "day": self.day, "account": self.user,
-                "board": self.board, "done": sorted(self.done), "steps": self.steps, "round": self.round,
+                "bossAttempts": sorted(self.boss_attempts), "board": self.board, "done": sorted(self.done), "steps": self.steps, "round": self.round,
                 "losses": {name: list(table.items()) for name, table in self.losses.items()}})
 
     def finish(self):

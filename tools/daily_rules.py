@@ -54,8 +54,8 @@ new floors with the game's background auto climb, early in the run (they refill 
 difficulties in order (hard first by default; each has 120 floors), the lost climbs at one floor
 allowed (failures, 5 by default: "超过5次就跳过") and what follows (afterFailures: switch, the next
 difficulty, by default since 2026-12-19 - the user: "当前难度的都已通关，或尝试后判定为失败，可以换难度继续"
-- or stop, the keys kept; rules saved before schema 3 switch). A boss floor next always stops the
-climb: the keys left are for the player's boss fight.
+- or stop, the keys kept; rules saved before schema 3 switch). A boss floor can use the team already
+shown for that floor once. Without a team or after a defeat, the remaining keys are kept.
 Settings tidy (2026-12-18, the user: "超级突袭一般只有两倍，只有阵营之战有三倍"; "选困难就默认这个操作"):
 Super Raid is off or x2, x3 only in Faction Wars (a saved "max" is the highest offered, a saved x3
 outside Faction Wars x2); a difficulty is hard or normal, that one first and the other when it has
@@ -129,7 +129,7 @@ def default_doom_tower() -> dict[str, Any]:
 
 
 def default_tower_climb() -> dict[str, Any]:
-    return {"enabled": True, "order": "hard", "failures": 5, "afterFailures": "switch"}
+    return {"enabled": True, "order": "hard", "failures": 5, "afterFailures": "switch", "savedBossTeam": True}
 
 
 CITY_LOSSES = (1, 5)  # Cursed City: losses on one stage before the next
@@ -167,6 +167,8 @@ def _rerun_rule(given: Any) -> dict[str, Any]:
 def _climb_rule(given: Any) -> dict[str, Any]:
     given = given if isinstance(given, dict) else {}
     rule = default_tower_climb()
+    if isinstance(given.get("savedBossTeam"), bool):
+        rule["savedBossTeam"] = given["savedBossTeam"]
     if isinstance(given.get("enabled"), bool):
         rule["enabled"] = given["enabled"]
     order = OLD_CLIMB_ORDERS.get(given.get("order"), given.get("order"))

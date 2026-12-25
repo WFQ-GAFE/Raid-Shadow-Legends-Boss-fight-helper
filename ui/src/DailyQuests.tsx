@@ -54,7 +54,7 @@ export type FactionWarsRule = BattleRule & { enabled: boolean; difficulty: Diffi
 export type DoomTowerRule = { enabled: boolean; bosses: number[]; difficulty: Difficulty; superRaid: SuperRaid; retries: number }
 export type TowerBoss = { id: number; name: string }
 // Doom Tower's gold keys (2026-12-12): the background auto climb, early in the run.
-export type TowerClimbRule = { enabled: boolean; order: Difficulty; failures: number; afterFailures: 'stop' | 'switch' }
+export type TowerClimbRule = { enabled: boolean; savedBossTeam?: boolean; order: Difficulty; failures: number; afterFailures: 'stop' | 'switch' }
 // Another pass of the run when quests were cut short (2026-12-15, tools/daily_rerun.py).
 export type RerunRule = { enabled: boolean; rounds: number; energyMinutes: number }
 export type DailyRules = {
@@ -114,7 +114,10 @@ export type DailyStep = {
   lost?: number
   opened?: number  // the forest: slots that are no battle opened for energy
   keys?: number
-  bossFloor?: string  // the climb: the boss floor a difficulty waits at (the player beats it first)
+  bossFloor?: string
+  bossActive?: boolean
+  pendingRetry?: boolean
+  recovering?: boolean
   current?: number
   away?: boolean
   total?: number
@@ -130,7 +133,10 @@ const POLL_MS = 2000
 function reasonText(reason?: string) {
   if (!reason) return ''
   const key = `daily.reason.${reason}`
-  return hasMessage(key) ? tr(key) : reason
+  if (hasMessage(key)) return tr(key)
+  if (reason.startsWith('not_on_')) return tr('daily.reason.screen_changed')
+  if (/^no_.*_on_/.test(reason)) return tr('daily.reason.view_loading')
+  return reason
 }
 
 function stepLabel(step: DailyStep) {
@@ -156,6 +162,9 @@ function stepLabel(step: DailyStep) {
 function stepText(step: DailyStep) {
   if (step.status === 'running' && step.away) return tr('daily.backgroundAway')
   const reason = reasonText(step.reason)
+  const count = typeof step.required === 'number' ? ' · ' + (step.done ?? 0) + '/' + step.required : ''
+  if (step.pendingRetry) return [tr('daily.pendingRetry') + count, reason].filter(Boolean).join(' · ')
+  if (step.recovering && step.status === 'running') return tr('daily.recovering') + count
   if (step.step === 'claim') {
     if (step.status === 'submitted') return tr('daily.result.claimed', { count: step.count ?? 0 })
     if (step.status === 'nothing') return tr('daily.result.nothing')
@@ -207,13 +216,13 @@ function stepText(step: DailyStep) {
     }
   }
   if (step.step === 'towerClimb') {
-    // A difficulty whose next floor is a boss floor waits for the player (named with its floor).
-    const boss = step.bossFloor ? tr('daily.climb.bossFirst', { floor: step.bossFloor }) : ''
+    if (step.bossActive && step.status === 'running') return tr('daily.climb.fightingBoss')
+    const boss = step.bossFloor && step.reason === 'boss_floor_first' ? tr('daily.climb.bossFirst', { floor: step.bossFloor }) : ''
     if (step.status === 'running') {
       const running = tr('daily.climb.running', { current: step.current ?? 0, total: step.total ?? 0 })
       return boss ? `${running} · ${boss}` : running
     }
-    if (step.status === 'done') {
+    if (step.status === 'done' || step.battles) {
       const done = tr('daily.climb.done', { won: step.won ?? 0, lost: step.lost ?? 0, keys: step.keys ?? 0 })
       return [done, step.reason === 'boss_floor_first' ? '' : reason, boss].filter(Boolean).join(' · ')
     }
@@ -296,6 +305,8 @@ function arrangeSteps(steps: DailyStep[], board: DailyBoard | null): StepRow[] {
 }
 
 function stepTone(step: DailyStep) {
+  if (step.pendingRetry) return 'active'
+  if (step.reason === 'boss_defeat') return 'quiet'
   if (step.status === 'submitted' || step.status === 'done') return 'good'
   if (step.status === 'running' || step.status === 'waiting') return 'active'
   if (step.status === 'unavailable' || step.status === 'failed') return 'bad'
@@ -533,6 +544,8 @@ function TowerClimbRule({ rules, onChange }: { rules: DailyRules; onChange: (rul
   return (
     <RuleCard title={tr('daily.climb.title')} enabled={climb.enabled} onEnabled={(enabled) => set({ enabled })}>
       <DifficultyChoice value={climb.order} onChange={(order) => set({ order })} />
+      <Check checked={climb.savedBossTeam !== false} label={tr('daily.climb.savedBossTeam')}
+        onChange={(savedBossTeam) => set({ savedBossTeam })} />
       <Choice label={tr('daily.climb.failures')} value={climb.failures} options={CLIMB_FAILURES} text={timesText}
         onChange={(failures) => set({ failures })} />
       <Choice label={tr('daily.climb.afterFailures')} value={climb.afterFailures ?? 'switch'} options={CLIMB_AFTER}
