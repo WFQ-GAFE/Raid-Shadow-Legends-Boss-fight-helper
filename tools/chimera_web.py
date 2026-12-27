@@ -69,7 +69,19 @@ def enable_per_monitor_dpi_awareness() -> None:
 enable_per_monitor_dpi_awareness()
 
 
+# Isolate desktop import checks even when Windows elevation drops the caller's
+# environment. This mode has no game discovery and uses a fresh temporary store.
+_IMPORT_CHECK = sys.argv[1:] == ["--check-strategy-import"]
+
+
 def _runtime_project_root() -> Path:
+    if _IMPORT_CHECK:
+        import tempfile
+        root = Path(tempfile.mkdtemp(prefix="RSL-ImportTest-"))
+        (root / "config").mkdir()
+        (root / "config/raid-boss-ui-preferences.user.json").write_text('{"language":"en"}', encoding="utf-8")
+        os.environ["CHIMERA_PROJECT_ROOT"] = str(root)
+        return root
     configured = os.environ.get("CHIMERA_PROJECT_ROOT")
     if configured:
         return Path(configured).resolve()
@@ -1621,7 +1633,7 @@ class ChimeraService:
             item["error"] = ui_text("runtime.incomplete") if failed else ui_text("runtime.initializing")
 
     def _scan_processes(self):
-        found = raid_processes()
+        found = {} if _IMPORT_CHECK else raid_processes()
         attach_windows(found)
         valid: dict[int, dict[str, Any]] = {}
         for raw in found.values():
@@ -3649,6 +3661,10 @@ class ChimeraHandler(BaseHTTPRequestHandler):
             return
         try:
             body = self._body()
+            if self.path == "/api/strategy/pick":
+                pick = getattr(self.server.service, "strategy_picker", None)
+                self._json(pick() if pick else {"noDesktop": True})
+                return
             if self.path not in ("/api/ui-error", "/api/launcher", "/api/score-run"):
                 try:
                     self.server.service.use_strategy_account(body.get("pid"))
@@ -4061,6 +4077,46 @@ def self_test() -> int:
     return 0
 
 
+def pick_strategy_file(window) -> dict[str, Any]:
+    """Use the desktop's own UI thread for the modal dialog. Never accept a path from the client."""
+    from System import Action
+    from System.Windows.Forms import DialogResult, OpenFileDialog
+
+    selected = []
+
+    def show_dialog():
+        dialog = OpenFileDialog()
+        try:
+            dialog.Filter = "JSON (*.json)|*.json"
+            dialog.Multiselect = False
+            dialog.RestoreDirectory = True
+            dialog.CheckFileExists = True
+            if dialog.ShowDialog(window.native) == DialogResult.OK:
+                selected.append(Path(str(dialog.FileName)))
+        finally:
+            dialog.Dispose()
+
+    try:
+        window.native.Invoke(Action(show_dialog))
+    except Exception as error:
+        desktop_lifecycle_log(f"strategy_picker_failed {type(error).__name__}")
+        raise ValueError(ui_text("import.readFailed")) from None
+    if not selected:
+        return {"cancelled": True}
+    path = selected[0]
+    if path.suffix.lower() != ".json":
+        raise ValueError(ui_text("app.theStrategyFileIsNot"))
+    limit = 16 * 1024 * 1024
+    try:
+        with path.open("rb") as stream:
+            content = stream.read(limit + 1)
+        if len(content) > limit:
+            raise ValueError(ui_text("app.theStrategyFileCannotExceed"))
+        return {"name": path.name, "text": content.decode("utf-8-sig")}
+    except (OSError, UnicodeError):
+        raise ValueError(ui_text("import.readFailed")) from None
+
+
 def desktop_lifecycle_log(event: str, error: Exception | None = None) -> None:
     """Persist desktop failures even when the frozen app has no console."""
     try:
@@ -4082,6 +4138,7 @@ def main() -> int:
     if len(sys.argv) >= 3 and sys.argv[1] == "--internal-worker":
         return run_internal_worker(sys.argv[2], sys.argv[3:])
     parser = argparse.ArgumentParser(description="奇美拉 React 策略中心")
+    parser.add_argument("--check-strategy-import", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--no-window", action="store_true", help=argparse.SUPPRESS)
     # Started by an update: the previous instance's process id, which still holds the lock.
@@ -4140,10 +4197,11 @@ def main() -> int:
         url = f"http://127.0.0.1:{port}/?token={token}"
         server_thread = threading.Thread(target=server.serve_forever, daemon=True, name="chimera-ui-http")
         server_thread.start()
-        service.start_net_guard()
+        if not _IMPORT_CHECK:
+            service.start_net_guard()
         # One update check per launch, in the packaged tool (or with a local test feed);
         # after that only when the user asks in the update dialog.
-        if service.updater.can_install or service.updater.local:
+        if not _IMPORT_CHECK and (service.updater.can_install or service.updater.local):
             service.updater.check()
         # The address goes only to a launcher that captured the output (a double-clicked window has none):
         # it lets a local script start a daily run in a restarted window, as the user asked (2026-12-21).
@@ -4162,7 +4220,7 @@ def main() -> int:
         webview.settings["SHOW_DEFAULT_MENUS"] = False
         webview.settings["ALLOW_DOWNLOADS"] = True
         window = webview.create_window(
-            f"{APP_NAME} {APP_VERSION}".strip(),
+            f"{APP_NAME} {APP_VERSION}".strip() + (" · Import test" if _IMPORT_CHECK else ""),
             url,
             width=1380,
             height=860,
@@ -4179,6 +4237,17 @@ def main() -> int:
             service.controller.request_shutdown()
             desktop_lifecycle_log("window_close_requested")
 
+        picker_lock = threading.Lock()
+
+        def pick_once():
+            if not picker_lock.acquire(blocking=False):
+                raise ValueError(ui_text("import.busy"))
+            try:
+                return pick_strategy_file(window)
+            finally:
+                picker_lock.release()
+
+        service.strategy_picker = pick_once
         window.events.closing += closing_window
         service.request_restart = window.destroy
         window.events.closed += startup.close
