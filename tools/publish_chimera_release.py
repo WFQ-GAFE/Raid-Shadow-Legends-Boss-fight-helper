@@ -35,7 +35,7 @@ def publish(source: Path, version: str, expected_sha256: str,
             directory: Path = DEFAULT_RELEASE) -> dict:
     source = source.resolve(strict=True)
     directory = directory.resolve()
-    if not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?", version):
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9.-]+)?", version):
         raise ReleasePublishError("发布版本号无效。")
     payload = source.read_bytes()
     digest = hashlib.sha256(payload).hexdigest()

@@ -6,6 +6,7 @@ import { LogView } from './LogView'
 import { DecisionRows } from './DecisionRows'
 import { CollapsiblePanel } from './CollapsiblePanel'
 import { TeamPreviewDialog, TeamPreviewSummary, type TeamPreviewSummaryState, type TeamSnapshot } from './TeamPreview'
+import { StrategyImport } from './StrategyImport'
 import { TeamPicker, type ChosenTeam, type RosterHero } from './TeamPicker'
 import { TrialHeroesDialog } from './TrialHeroes'
 import { DailyQuests, type DailyBoard, type DailyRules, type DailyRun, type TowerBoss } from './DailyQuests'
@@ -2547,7 +2548,8 @@ function App() {
   }
   const [logsExpanded, setLogsExpanded] = useState(false)
   const [ruleSearch, setRuleSearch] = useState('')
-  const strategyImportRef = useRef<HTMLInputElement | null>(null)
+  const [importScope,setImportScope]=useState<{key:string;pid?:number;recover:boolean}|null>(null)
+  const openImport=()=>setImportScope({key:editorRef.current.key,pid:selectedPid,recover:data?.storageHealth?.ok===false})
   const [trialOpen, setTrialOpen] = useState(false)
   const [trialHeroesOpen, setTrialHeroesOpen] = useState(false)
   // Newer releases (AppUpdate.tsx): the short status from each poll, and the dialog.
@@ -3125,18 +3127,14 @@ function App() {
     }
   }
 
-  async function importStrategyFile(event: React.ChangeEvent<HTMLInputElement>) {
-    const file = event.currentTarget.files?.[0]
-    event.currentTarget.value = ''
-    if (!file || profileBusy || controller.running) return
-    if (file.size > 16 * 1024 * 1024) {
-      setError(tr('app.theStrategyFileCannotExceed'))
-      return
-    }
+  async function importDocument(document:unknown) {
+    if (!importScope||importScope.key!==editorRef.current.key||importScope.pid!==selectedPid||
+        importScope.recover!==(data?.storageHealth?.ok===false)||controller.running||profileBusy||saving||loadingContext)
+      throw Error(tr('import.changed'))
+    const scope=importScope
     setProfileBusy(true)
     setError('')
     try {
-      const document = JSON.parse(await file.text()) as unknown
       if (data?.storageHealth?.ok === false) {
         await api('/api/config/recover', { method: 'POST', body: JSON.stringify({ bossMode, document, pid: selectedPid }) })
         await load(selectedPid, false, bossMode)
@@ -3147,10 +3145,9 @@ function App() {
         method: 'POST',
         body: JSON.stringify({ action: 'import', bossMode, document, pid: selectedPid }),
       })
+      if (scope.key!==editorRef.current.key) throw Error(tr('import.changed'))
       applyStrategyBundle(result)
       setNotice(result.message ?? tr('app.strategyImportedAsANew'))
-    } catch (reason) {
-      setError(reason instanceof SyntaxError ? tr('app.theStrategyFileIsNot') : reason instanceof Error ? reason.message : String(reason))
     } finally {
       setProfileBusy(false)
     }
@@ -3327,7 +3324,7 @@ function App() {
           {strategyMenuOpen && <div className="strategy-menu" role="menu">
             {([
               ['copy', <Copy size={16} />, tr('app.createCopy'), () => openProfileNameDialog('create')],
-              ['import', <Upload size={16} />, tr('app.importStrategy'), () => strategyImportRef.current?.click()],
+              ['import', <Upload size={16} />, tr('app.importStrategy'), openImport],
               ['export', <Download size={16} />, tr('app.exportStrategy'), () => void exportStrategyProfile()],
               ['rename', <Edit3 size={16} />, tr('app.renameStrategyGroup'), () => void beginRename()],
               ['delete', <Trash2 size={16} />, tr('app.deleteStrategyGroup'), () => void deleteStrategyProfile()],
@@ -3337,7 +3334,6 @@ function App() {
                 onClick={() => { setStrategyMenuOpen(false); run() }}>{icon}<span>{label}</span></button>
             ))}
           </div>}
-          <input ref={strategyImportRef} className="sr-only" type="file" accept=".json,.raid-strategy.json,application/json" onChange={(event) => void importStrategyFile(event)} />
         </div>}
       </div>
 
@@ -3556,7 +3552,7 @@ function App() {
 <section className="card recovery-card" role="alert">
             <strong>{tr('app.theStrategyFileNeedsRecovery')}</strong><p>{data.storageHealth.error}</p>
             <button className="button primary" disabled={controller.running || !data.storageHealth.backups.length} onClick={() => void recoverConfig()}>{tr('app.restoreTheLatestValidBackup')}</button>
-            <button className="button ghost" disabled={controller.running || profileBusy} onClick={() => strategyImportRef.current?.click()}>{tr('app.restoreThisModeFromAn')}</button>
+            <button className="button ghost" disabled={controller.running || profileBusy} onClick={openImport}>{tr('app.restoreThisModeFromAn')}</button>
             {!data.storageHealth.backups.length && <p>{tr('app.noValidBackupIsAvailable')}</p>}
           </section>
           </CollapsiblePanel>}
@@ -3597,6 +3593,10 @@ function App() {
         </section>
       </main>}
 
+      {importScope&&<StrategyImport mode={modeName(bossMode)} account={strategyAccount.name??selectedProcess?.accountName??''}
+        recover={importScope.recover} blocked={profileBusy||saving||controller.running||loadingContext}
+        onChoose={()=>api('/api/strategy/pick',{method:'POST'})}
+        onClose={()=>setImportScope(null)} onImport={importDocument}/>}
       <Dialog.Root open={profileDialog !== null} onOpenChange={(open) => { if (!open && !profileBusy) setProfileDialog(null) }}>
         <Dialog.Portal>
           <Dialog.Overlay className="dialog-overlay" />
